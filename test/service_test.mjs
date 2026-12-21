@@ -121,7 +121,7 @@ const hook = http.createServer((req, res) => {
 }).listen(0, '127.0.0.1');
 await new Promise((r) => hook.once('listening', r));
 const port = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
-const copyTo = path.join(tmp, 'Fast SSD', 'Reconcile Copies');
+const copyTo = path.join(tmp, 'Fast SSD', 'Reconciler Copies');
 fs.mkdirSync(path.dirname(copyTo), { recursive: true });
 const env = { ...process.env, APP_PORT: String(port), APP_SECRET: 'test-token', APP_HOME: home, RECONCILE_TRASH: path.join(tmp, 'Trash'),
   RECONCILE_PRO_TOOLS_RUNNING: '0', RECONCILE_FAKE_READ_MBPS: '20',               // the "card" reads slowly

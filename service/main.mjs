@@ -270,7 +270,7 @@ try {
   if (sp?.scan?.lines) { scan = Scan.restore(sp.scan, { cacheDir: path.join(HOME, 'cache', 'envelopes'), copyDirs: settings.copyDirs ?? [], onChange: push, onSave: save, log }); log(`restored the save point (${sp.why})`); }
 } catch {}
 server.listen(PORT, '127.0.0.1', () => {
-  log(`Reconcile on http://127.0.0.1:${PORT}`);
+  log(`Reconciler on http://127.0.0.1:${PORT}`);
   findSession().then(() => refreshPending(true)).then(() => push()).catch(() => {});
 });
 

@@ -64,7 +64,7 @@ export function pressClear(pid, button = 'Remove') {
     if (!e) return resolve(String(out).trim());
     if (/-1719|-25211|assistive|not allowed/i.test(String(err))) {
       execFile('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'], () => {});
-      return reject(new ImportRefused('Reconcile needs Accessibility to press Clear in Pro Tools. Turn Reconcile on in System Settings › Privacy & Security › Accessibility (opened for you), then delete again.'));
+      return reject(new ImportRefused('Reconciler needs Accessibility to press Clear in Pro Tools. Turn Reconciler on in System Settings › Privacy & Security › Accessibility (opened for you), then delete again.'));
     }
     reject(new Error(`Couldn’t press Clear in Pro Tools: ${String(err || e.message).trim()}`));
   }));

@@ -61,7 +61,7 @@ export async function copyTargets({ exclude, need, home }) {
     if (v.startsWith('.') || v === 'Recovery') continue;
     const mount = path.join('/Volumes', v);
     try { if (fs.realpathSync(mount) === '/') continue; } catch { continue; }
-    await add(v, mount, path.join(mount, 'Reconcile Copies'));
+    await add(v, mount, path.join(mount, 'Reconciler Copies'));
   }
   if (process.env.RECONCILE_FAKE_TARGETS) return JSON.parse(process.env.RECONCILE_FAKE_TARGETS);
   if (!proToolsRunning()) {

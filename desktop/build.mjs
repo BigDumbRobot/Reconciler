@@ -13,7 +13,7 @@ import { packager } from '@electron/packager';
 
 // ---- BUILD ----------------------------------------------------------------------
 const BUILD_CONFIG = {
-  name: 'Reconcile',
+  name: 'Reconciler',
   bundleId: 'ca.arraymusic.reconcile',
   category: 'public.app-category.productivity',
   copyright: 'Arraymusic',

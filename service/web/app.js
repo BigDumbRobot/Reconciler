@@ -117,7 +117,7 @@ $('lines').addEventListener('click', guard(async (e) => {
   if (b.dataset.act === 'reconcile') return api('reconcile', { id });
   if (b.dataset.act === 'repair-backup') {
     const l = S.scan.lines.find((x) => x.id === id);
-    const yes = await ask({ title: 'Repair the backup recording?', body: `<p>${esc(l.name)}: ${esc(l.backup.items[0] || '')}${l.backup.count > 1 ? ` and ${l.backup.count - 1} more` : ''}.</p><p class="fine">Reconcile writes the master’s audio for those stretches as new files in the session’s <b>Repaired Backup</b> folder, in the backup’s format. The backup’s own files aren’t changed.</p>`,
+    const yes = await ask({ title: 'Repair the backup recording?', body: `<p>${esc(l.name)}: ${esc(l.backup.items[0] || '')}${l.backup.count > 1 ? ` and ${l.backup.count - 1} more` : ''}.</p><p class="fine">Reconciler writes the master’s audio for those stretches as new files in the session’s <b>Repaired Backup</b> folder, in the backup’s format. The backup’s own files aren’t changed.</p>`,
       buttons: [['no', 'Cancel'], ['yes', 'Repair the backup', 'warn']] });
     if (yes === 'yes') await api('repair-backup', { id });
   }
@@ -242,7 +242,7 @@ async function proToolsReady() {
     await ask({ title: 'Another session is open', body: '<p>Pro Tools has a different session open. Open this session in Pro Tools, then import again.</p>', buttons: [['ok', 'OK', 'primary']] });
     return false;
   }
-  const v = await ask({ title: 'Pro Tools isn’t open', body: `<p>The corrected audio goes into the session in Pro Tools. Open <b>${esc((S.pending?.session || '').split('/').pop())}</b> in Pro Tools now?</p><p class="fine">Reconcile waits until the session is open, then carries on.</p>`,
+  const v = await ask({ title: 'Pro Tools isn’t open', body: `<p>The corrected audio goes into the session in Pro Tools. Open <b>${esc((S.pending?.session || '').split('/').pop())}</b> in Pro Tools now?</p><p class="fine">Reconciler waits until the session is open, then carries on.</p>`,
     buttons: [['cancel', 'Cancel'], ['open', 'Open Pro Tools', 'primary']] });
   if (v !== 'open') return false;
   await api('open-session');
@@ -286,7 +286,7 @@ async function importFlow() {
   if (r.state === 'done') {
     const un = r.unplaced?.length ? `<p class="warning">Not imported (${r.unplaced.length}):</p><ul>${r.unplaced.map((u) => `<li>${esc(u.track)}: ${esc(u.reason)}</li>`).join('')}</ul><p class="fine">Those clips are in the session’s Reconciled Audio folder.</p>` : '';
     await ask({ title: 'Imported into Pro Tools', body: `<p><b>${r.placed}</b> corrected section${r.placed === 1 ? '' : 's'} placed${r.tracks.length ? ` on ${esc(r.tracks.join(', '))}` : ''}, each with a marker.</p>${r.created.length ? `<p class="fine">New tracks: ${esc(r.created.join(', '))}</p>` : ''}${un}`, buttons: [['ok', 'OK', 'primary']] });
-  } else await ask({ title: r.state === 'refused' ? 'Not imported' : 'Import failed', body: `<p>${esc(r.error)}</p><p class="fine">Nothing in the session was changed by Reconcile${r.state === 'refused' ? '' : ' after the error'}.</p>`, buttons: [['ok', 'OK'], ['again', 'Try again', 'primary']] }).then((v) => (v === 'again' ? importFlow() : null));
+  } else await ask({ title: r.state === 'refused' ? 'Not imported' : 'Import failed', body: `<p>${esc(r.error)}</p><p class="fine">Nothing in the session was changed by Reconciler${r.state === 'refused' ? '' : ' after the error'}.</p>`, buttons: [['ok', 'OK'], ['again', 'Try again', 'primary']] }).then((v) => (v === 'again' ? importFlow() : null));
 }
 // the page's own copy of the match, so a changed "Into" shows at once (the service checks it again on import)
 function replan(p, chosen) {
@@ -337,7 +337,7 @@ function render() {
   $('pending').hidden = !pd?.clips || !!sc?.reconcile.working;
   if (pd?.clips) {
     $('pendingText').textContent = `${pd.clips} corrected clip${pd.clips === 1 ? '' : 's'} (${pd.tracks} track${pd.tracks === 1 ? '' : 's'}) not imported into Pro Tools yet`;
-    $('pendingNote').textContent = `In ${(pd.session || '').split('/').pop()}’s Reconciled Audio folder.${sc?.restored ? ' Picked up from the save point after Reconcile closed unexpectedly.' : ''}`;
+    $('pendingNote').textContent = `In ${(pd.session || '').split('/').pop()}’s Reconciled Audio folder.${sc?.restored ? ' Picked up from the save point after Reconciler closed unexpectedly.' : ''}`;
     $('importNow').disabled = importing;
     $('importNow').textContent = importing ? 'Importing…' : 'Import into Pro Tools…';
   }
@@ -346,5 +346,5 @@ function render() {
   maybeAsk();
 }
 
-if (!TOKEN) $('status').innerHTML = '<b class="problem">Open Reconcile from its app</b>';
+if (!TOKEN) $('status').innerHTML = '<b class="problem">Open Reconciler from its app</b>';
 connect();

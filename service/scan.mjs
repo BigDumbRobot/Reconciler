@@ -165,7 +165,7 @@ export class Scan {
     if (!mFiles.length) throw new Error(`No WAV recordings in ${this.audioDir}.`);
     const bFiles = listAudio(this.backupDir, true).filter((f) => !f.path.startsWith(this.audioDir + path.sep));
     if (!bFiles.length) throw new Error(`No WAV recordings in the backup folder ${this.backupDir}.`);
-    if (bFiles.length > 512) throw new Error(`The backup folder holds ${bFiles.length} recordings; Reconcile reads up to 512. Choose the folder of one session.`);
+    if (bFiles.length > 512) throw new Error(`The backup folder holds ${bFiles.length} recordings; Reconciler reads up to 512. Choose the folder of one session.`);
     const mProbe = await this.#probe(mFiles);
     const bProbe = await this.#probe(bFiles);
     if (sig.aborted) return;

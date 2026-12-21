@@ -171,7 +171,7 @@ const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLower
 export async function connect({ schemaDir, sessionDir, address, proTools, schema }) {
   schema ??= await schemaFor(schemaDir, proTools);
   let ptsl;
-  try { ptsl = await PtslClient.open({ schema, address, company: 'Arraymusic', app: 'Reconcile', timeoutMs: 20000 }); }
+  try { ptsl = await PtslClient.open({ schema, address, company: 'Arraymusic', app: 'Reconciler', timeoutMs: 20000 }); }
   catch { throw new ImportRefused('Pro Tools isn’t open, or isn’t ready for scripting. Open the session in Pro Tools, then import again.'); }
   try {
     let sp = '';
@@ -186,7 +186,7 @@ export async function connect({ schemaDir, sessionDir, address, proTools, schema
 export async function openSession({ schemaDir, sessionDir, address, proTools }) {
   if (!address) { try { execFileSync('/usr/bin/pgrep', ['-f', PRO_TOOLS_PROCESS], { stdio: 'ignore' }); } catch { return 'none'; } }
   let ptsl;
-  try { ptsl = await PtslClient.open({ schema: await schemaFor(schemaDir, proTools), address, company: 'Arraymusic', app: 'Reconcile', timeoutMs: 5000 }); }
+  try { ptsl = await PtslClient.open({ schema: await schemaFor(schemaDir, proTools), address, company: 'Arraymusic', app: 'Reconciler', timeoutMs: 5000 }); }
   catch { return 'unknown'; }
   try {
     const sp = (await ptsl.call('CId_GetSessionPath')).session_path?.path ?? '';

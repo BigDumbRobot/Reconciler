@@ -19,7 +19,7 @@ const { createEngineLifecycle, portAvailable, availablePort } = require('./lifec
 
 // ---- CONFIG ---------------------------------------------------------------------
 const CONFIG = {
-  name: 'Reconcile',
+  name: 'Reconciler',
   dataFolder: null,
   entry: ['service', 'main.mjs'],               // the service's start file, inside the engine folder
   devEngineDir: path.resolve(__dirname, '..'),  // where the service is when not packaged
@@ -30,7 +30,7 @@ const CONFIG = {
   healthPath: '/health',
   background: '#0f1115',
   pages: [
-    { label: 'Reconcile', path: '/', accelerator: 'CmdOrCtrl+1', home: true },
+    { label: 'Reconciler', path: '/', accelerator: 'CmdOrCtrl+1', home: true },
   ],
   copyLink: null,
   keepRunningWhenWindowCloses: false,            // nothing else uses the service: quitting the window quits the app
