@@ -8,6 +8,8 @@
 //
 // Masters are never written. Repairs are new files in <session>/Reconciled Audio and <session>/Repaired Backup.
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { runEngine } from './engine.mjs';
@@ -584,9 +586,14 @@ export class Scan {
     const want = new Set(names), moved = [], failed = [];
     for (const f of this.silentFiles().filter((x) => want.has(x.name))) {
       try {
-        let dest = path.join(trashDir, path.basename(f.file));
-        for (let k = 2; fs.existsSync(dest); k++) dest = path.join(trashDir, `${path.basename(f.file, path.extname(f.file))} ${k}${path.extname(f.file)}`);
-        fs.renameSync(f.file, dest);
+        // macOS's own Trash (Put Back works; ~/.Trash itself is closed to apps); a plain folder in tests
+        if (!trashDir && fs.existsSync('/usr/bin/trash')) execFileSync('/usr/bin/trash', [f.file]);
+        else {
+          trashDir ||= path.join(os.homedir(), '.Trash');
+          let dest = path.join(trashDir, path.basename(f.file));
+          for (let k = 2; fs.existsSync(dest); k++) dest = path.join(trashDir, `${path.basename(f.file, path.extname(f.file))} ${k}${path.extname(f.file)}`);
+          fs.renameSync(f.file, dest);
+        }
         for (const l of this.lines) if (l.file === f.file) l.deleted = true;
         moved.push(f.name);
       } catch (e) { failed.push({ name: f.name, reason: e.code === 'EXDEV' ? 'it is on another disk than the Trash' : e.message }); }

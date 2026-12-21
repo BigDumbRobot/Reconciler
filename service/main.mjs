@@ -215,7 +215,7 @@ const api = {
         return [409, { error: e.message }];
       }
     }
-    const r = scan.trashSilent(trash.map((f) => f.name), process.env.RECONCILE_TRASH || path.join(os.homedir(), '.Trash'));
+    const r = scan.trashSilent(trash.map((f) => f.name), process.env.RECONCILE_TRASH || null);
     r.failed.push(...kept);
     r.tracksDeleted = tracksDeleted;
     r.inProTools = open === 'this';

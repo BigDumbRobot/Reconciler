@@ -82,9 +82,9 @@ if (schemaSrc) {
       const ids = sel ? new Set(ptState.clipSel.map((id) => ptState.clips.find((c) => c.clip_id === id)?.file_id)) : null;
       return { file_locations: ptState.files.filter((f) => !ids || ids.has(f.file_id)) };
     },
-    GetTrackPlaylists: (b) => ({ playlists: [{ playlist_id: `pl-${b.track_id}`, playlist_name: 'main', is_target: true, playlist_type: 'PType_Main' }] }),
-    GetPlaylistElements: (b) => ({ elements_list: (ptState.timeline[b.playlist_id.slice(3)] ?? []).map((e) => ({ start_time: { location: String(e.s) }, end_time: { location: String(e.e) },
-      channel_clips: e.clips.map((clip_id) => ({ clip_id, is_null: false })) })) }),
+    // like the real Pro Tools: playlist contents are private API
+    GetTrackPlaylists: () => { throw { type: 'PT_CannotBeDone', message: 'Private API has not been enabled in this session.' }; },
+    GetPlaylistElements: () => { throw { type: 'PT_CannotBeDone', message: 'Private API has not been enabled in this session.' }; },
     SetTimelineSelection: (b) => {
       ptState.sel = { in_time: b.in_time, out_time: b.out_time };
       for (const t of T) t.track_attributes.has_edit_selection = t.track_attributes.is_selected;
@@ -104,6 +104,8 @@ if (schemaSrc) {
     ptState.clips.push({ clip_id, file_id, clip_full_name: name, clip_root_name: name });
     ptState.timeline[t.id] = [{ s: T1, e: T1 + len, clips: [clip_id] }];
   }
+  ptState.contains = () => { for (const t of T) t.track_attributes.contains_clips = (ptState.timeline[t.id] ?? []).length > 0; };
+  ptState.contains();
   pt = await startFakeProTools(schema, { tracks: [], handlers });
   pt.state.tracks = T;                                             // the stand-in's GetTrackList reads this list
 } else console.log('skip import checks: no PTSL schema found (extract one with lib/blocks/ptsl-client/extract-schema.mjs)');
@@ -116,6 +118,7 @@ const hook = http.createServer((req, res) => {
     ptState.clips = ptState.clips.filter((c) => !ptState.clipSel.includes(c.clip_id));
     for (const k of Object.keys(ptState.timeline)) ptState.timeline[k] = ptState.timeline[k].filter((e) => !e.clips.some((c) => ptState.clipSel.includes(c)));
     ptState.clipSel = [];
+    ptState.contains();
   }
   res.end('clicked');
 }).listen(0, '127.0.0.1');
@@ -193,7 +196,7 @@ try {
     // Pro Tools open with this session: a stray clip-list selection (another file) stops it before anything is pressed
     ptState.strayClipSel = ['rec-KICK_01'];
     sr = await call('silent', { action: 'delete', names: ['SPARE_01'] });
-    check(sr.status === 200 && !sr.moved.length && /KICK_01\.wav selected/.test(sr.failed[0]?.reason) && !ptState.presses.length,
+    check(sr.status === 200 && !sr.moved.length && /KICK_01\.wav/.test(sr.failed[0]?.reason) && !ptState.presses.length,
       `refused when the clip list has another file selected; nothing pressed or moved (${JSON.stringify(sr)})`);
     ptState.strayClipSel = [];
     // then: the take selected on its track only, Clear › Remove, the clip gone, the file to the Trash, the empty track deleted
