@@ -1,0 +1,9 @@
+engine/reconcile-engine
+*.part
+.DS_Store
+node_modules/
+dist/
+desktop/build/
+desktop/dist/
+desktop/node_modules/
+schema/

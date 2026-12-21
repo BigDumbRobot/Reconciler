@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reconcile</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Reconcile</h1>
+  <span class="fine">Master recordings checked against a backup, sample by sample</span>
+  <div class="status" id="status"></div>
+</header>
+<main>
+  <section class="card" id="folders">
+    <div class="field">
+      <label for="master">Master</label>
+      <div class="pick-row"><input id="master" placeholder="The Pro Tools session folder (or its Audio Files)" spellcheck="false"><button type="button" id="pickMaster" class="desktop-only">Choose…</button></div>
+      <p class="note">Pro Tools’ recordings. They are never changed: repairs are new files in the session’s Reconciled Audio folder.</p>
+    </div>
+    <div class="field">
+      <label for="backup">Backup</label>
+      <div class="pick-row"><input id="backup" placeholder="Any folder holding the backup recording (SD card, another recorder)" spellcheck="false"><button type="button" id="pickBackup" class="desktop-only">Choose…</button></div>
+      <p class="note">Tracks are found by their audio, not their names, so any recorder’s files work.</p>
+    </div>
+    <div class="row actions">
+      <button type="button" class="primary big" id="start">Verify</button>
+      <button type="button" class="big" id="cancel" hidden>Stop</button>
+      <span class="spacer"></span>
+      <button type="button" id="showReconciled" hidden>Show Reconciled Audio</button>
+      <button type="button" id="showRepaired" hidden>Show Repaired Backup</button>
+    </div>
+    <p class="problem" id="formError" hidden></p>
+  </section>
+
+  <section class="card pending" id="pending" hidden>
+    <div class="row"><div><b id="pendingText"></b><p class="fine" id="pendingNote"></p></div><span class="spacer"></span>
+      <button type="button" class="primary big" id="importNow">Import into Pro Tools…</button></div>
+  </section>
+
+  <section class="card" id="stage" hidden>
+    <div class="row"><b id="stageText"></b><span class="spacer"></span><span class="fine" id="stageCount"></span></div>
+    <div class="bar"><i id="stageBar"></i></div>
+  </section>
+
+  <section id="lines"></section>
+</main>
+
+<dialog id="dlg">
+  <form method="dialog" id="dlgForm">
+    <h2 id="dlgTitle"></h2>
+    <div id="dlgBody"></div>
+    <div class="row dlg-buttons" id="dlgButtons"></div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "reconcile",
+  "productName": "Reconcile",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Checks master recordings against a backup sample by sample, and repairs them.",
+  "scripts": {
+    "engine": "cc -O2 -Wall -o engine/reconcile-engine engine/engine.c engine/wav.c -lm",
+    "test": "npm run engine && python3 -I test/engine_test.py && node test/service_test.mjs",
+    "start": "node service/main.mjs"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.12.0",
+    "protobufjs": "^7.4.0"
+  }
+}

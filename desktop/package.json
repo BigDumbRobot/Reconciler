@@ -1,0 +1,9 @@
+{
+  "name": "reconcile-desktop",
+  "private": true,
+  "version": "0.0.0",
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.8.2"
+  }
+}
