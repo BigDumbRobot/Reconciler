@@ -222,8 +222,10 @@ async function silentFlow(sc) {
   if (v !== 'delete' || !picked.length) { await api('silent', { action: 'keep' }); return; }
   try {
     const r = await api('silent', { action: 'delete', names: picked });
-    if (r.failed.length) await ask({ title: 'Some weren’t moved', body: `<p>${r.moved.length} moved to the Trash. Not moved:</p><ul>${r.failed.map((f) => `<li>${esc(f.name)}: ${esc(f.reason)}</li>`).join('')}</ul>`, buttons: [['ok', 'OK', 'primary']] });
-    else toast(`${r.moved.length} silent recording${r.moved.length === 1 ? '' : 's'} moved to the Trash`);
+    const pl = (k, w) => `${k} ${w}${k === 1 ? '' : 's'}`;
+    const done = `${r.inProTools ? `${pl(r.moved.length, 'recording')} cleared from Pro Tools’ clip list and moved to the Trash` : `${pl(r.moved.length, 'silent recording')} moved to the Trash`}${r.tracksDeleted?.length ? `; ${pl(r.tracksDeleted.length, 'empty track')} deleted (${r.tracksDeleted.join(', ')})` : ''}`;
+    if (r.failed.length) await ask({ title: 'Some weren’t deleted', body: `<p>${esc(done)}. Not deleted:</p><ul>${r.failed.map((f) => `<li>${esc(f.name)}: ${esc(f.reason)}</li>`).join('')}</ul>`, buttons: [['ok', 'OK', 'primary']] });
+    else toast(done);
   } catch (e) {
     const again = await ask({ title: 'Not deleted', body: `<p>${esc(e.message)}</p>`, buttons: [['ok', 'Do Nothing'], ['again', 'Try again', 'primary']] });
     if (again === 'again') { seen.silent = null; return maybeAsk(); }

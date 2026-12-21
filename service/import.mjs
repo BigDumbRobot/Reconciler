@@ -143,17 +143,17 @@ export async function schemaFor(dir, proTools) {
 // Pro Tools requires a place for every audio import, even into the clip list (it then ignores it)
 const AT_START = { location_type: 'SLType_Start', location_options: 'TOOptions_Samples', location: { location: '0', time_type: 'TLType_Samples' } };
 
-async function assertStopped(ptsl) {
+export async function assertStopped(ptsl) {
   let r;
   try { r = await ptsl.call('CId_GetTransportState'); }
   catch (e) { throw new ImportRefused(e instanceof PtslError && /NoOpenedSession/.test(e.message) ? 'No session is open in Pro Tools.' : `Pro Tools didn’t say whether it is stopped (${e.message}).`); }
   if (!/TransportStopped$/.test(String(r.current_setting ?? ''))) throw new ImportRefused('Pro Tools is playing or recording. Stop it, then import again.');
 }
 
-async function pages(ptsl, cid, keys) {
+export async function pages(ptsl, cid, keys, body = {}) {
   const out = [];
   for (let offset = 0; ; ) {
-    const r = await ptsl.call(cid, { pagination_request: { limit: 100, offset } });
+    const r = await ptsl.call(cid, { ...body, pagination_request: { limit: 100, offset } });
     const list = keys.map((k) => r[k]).find(Array.isArray) ?? [];
     out.push(...list);
     offset += list.length;
@@ -168,7 +168,7 @@ async function trackList(ptsl) {
 const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 
 /** Connects, and checks that the session Reconcile checked is the one open. The caller closes it. */
-async function connect({ schemaDir, sessionDir, address, proTools, schema }) {
+export async function connect({ schemaDir, sessionDir, address, proTools, schema }) {
   schema ??= await schemaFor(schemaDir, proTools);
   let ptsl;
   try { ptsl = await PtslClient.open({ schema, address, company: 'Arraymusic', app: 'Reconcile', timeoutMs: 20000 }); }

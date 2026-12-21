@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
+import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { loadSchema } from '../lib/blocks/ptsl-client/client.mjs';
 import { startFakeProTools } from '../lib/blocks/ptsl-client/fake-pro-tools.mjs';
@@ -45,7 +46,8 @@ fs.mkdirSync(home); fs.mkdirSync(path.join(tmp, 'Trash'));
 const schemaSrc = [process.env.PTSL_SCHEMA_DIR, path.join(os.homedir(), 'Library/Application Support/Reconcile/schema'), path.join(os.homedir(), 'array-crew/studio/schema')]
   .find((d) => d && fs.existsSync(d) && fs.readdirSync(d).some((f) => f.endsWith('.desc')));
 let pt = null, fakeApp = null;
-const ptState = { sessionPath: path.join(session, 'Session.ptx'), clips: [], spots: [], markers: [], deleted: [], imports: [] };
+const ptState = { sessionPath: path.join(session, 'Session.ptx'), clips: [], spots: [], markers: [], deleted: [], imports: [],
+  files: [], timeline: {}, sel: { in_time: '0', out_time: '0' }, clipSel: [], strayClipSel: [], presses: [] };
 if (schemaSrc) {
   const schema = loadSchema(schemaSrc);
   fs.cpSync(schemaSrc, path.join(home, 'schema'), { recursive: true });
@@ -74,17 +76,57 @@ if (schemaSrc) {
     GetMemoryLocations: () => ({ memory_locations: [{ number: 1 }, { number: 32000 }], pagination_response: { total: 2 } }),
     CreateMemoryLocation: (b) => { ptState.markers.push(b); return {}; },
     DeleteTracks: (b) => { ptState.deleted.push(...b.track_names); return { success_count: b.track_names.length }; },
+    // the session's own recordings on the timeline (one main playlist per track), the timeline and clip-list selection
+    GetFileLocation: (b) => {
+      const sel = (b.file_filters ?? []).includes('FLTFilter_SelectedClipsClipsList');
+      const ids = sel ? new Set(ptState.clipSel.map((id) => ptState.clips.find((c) => c.clip_id === id)?.file_id)) : null;
+      return { file_locations: ptState.files.filter((f) => !ids || ids.has(f.file_id)) };
+    },
+    GetTrackPlaylists: (b) => ({ playlists: [{ playlist_id: `pl-${b.track_id}`, playlist_name: 'main', is_target: true, playlist_type: 'PType_Main' }] }),
+    GetPlaylistElements: (b) => ({ elements_list: (ptState.timeline[b.playlist_id.slice(3)] ?? []).map((e) => ({ start_time: { location: String(e.s) }, end_time: { location: String(e.e) },
+      channel_clips: e.clips.map((clip_id) => ({ clip_id, is_null: false })) })) }),
+    SetTimelineSelection: (b) => {
+      ptState.sel = { in_time: b.in_time, out_time: b.out_time };
+      for (const t of T) t.track_attributes.has_edit_selection = t.track_attributes.is_selected;
+      const s0 = Number(b.in_time), e0 = Number(b.out_time);
+      ptState.clipSel = [...ptState.strayClipSel, ...T.filter((t) => t.track_attributes.is_selected === 'TAState_SetExplicitly')
+        .flatMap((t) => (ptState.timeline[t.id] ?? []).filter((e) => e.s < e0 && e.e > s0).flatMap((e) => e.clips))];
+      return {};
+    },
+    GetTimelineSelection: () => ptState.sel,
+    Undo: () => ({}),
   };
+  // Kick (audio) and Spare (the silent take) as recorded: whole-file clips on the timeline at take 1
+  const T1 = facts.T1, len = 12 * 48000;
+  for (const [name, track] of [['KICK_01', 'Kick'], ['SPARE_01', add('Spare', 'TF_Mono').name]]) {
+    const file_id = `file-${name}`, clip_id = `rec-${name}`, t = T.find((x) => x.name === track);
+    ptState.files.push({ file_id, path: path.join(session, 'Audio Files', `${name}.wav`), info: { is_online: true } });
+    ptState.clips.push({ clip_id, file_id, clip_full_name: name, clip_root_name: name });
+    ptState.timeline[t.id] = [{ s: T1, e: T1 + len, clips: [clip_id] }];
+  }
   pt = await startFakeProTools(schema, { tracks: [], handlers });
   pt.state.tracks = T;                                             // the stand-in's GetTrackList reads this list
 } else console.log('skip import checks: no PTSL schema found (extract one with lib/blocks/ptsl-client/extract-schema.mjs)');
 
+// Pro Tools' Clear dialog, pressed: the clips selected in the clip list leave the session
+const hook = http.createServer((req, res) => {
+  const button = decodeURIComponent(req.url.slice(1));
+  ptState.presses.push({ button, clipSel: [...ptState.clipSel] });
+  if (button === 'Remove') {
+    ptState.clips = ptState.clips.filter((c) => !ptState.clipSel.includes(c.clip_id));
+    for (const k of Object.keys(ptState.timeline)) ptState.timeline[k] = ptState.timeline[k].filter((e) => !e.clips.some((c) => ptState.clipSel.includes(c)));
+    ptState.clipSel = [];
+  }
+  res.end('clicked');
+}).listen(0, '127.0.0.1');
+await new Promise((r) => hook.once('listening', r));
 const port = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 const copyTo = path.join(tmp, 'Fast SSD', 'Reconcile Copies');
 fs.mkdirSync(path.dirname(copyTo), { recursive: true });
 const env = { ...process.env, APP_PORT: String(port), APP_SECRET: 'test-token', APP_HOME: home, RECONCILE_TRASH: path.join(tmp, 'Trash'),
   RECONCILE_PRO_TOOLS_RUNNING: '0', RECONCILE_FAKE_READ_MBPS: '20',               // the "card" reads slowly
   RECONCILE_FAKE_TARGETS: JSON.stringify([{ name: 'Fast SSD', mount: path.dirname(copyTo), dir: copyTo, free: 5e11, mbps: 900, measured: true }]),
+  RECONCILE_CLEAR_CMD: JSON.stringify([process.execPath, '-e', 'fetch(process.argv[1] + "/" + encodeURIComponent(process.argv[2])).then((r) => r.text()).then((t) => process.stdout.write(t))', `http://127.0.0.1:${hook.address().port}`]),
   ...(pt ? { PTSL_ADDRESS: pt.address, PRO_TOOLS_APP: fakeApp } : {}) };
 let svc, svcLog = '';
 async function startSvc() {
@@ -146,13 +188,24 @@ try {
 
   // silent recordings: listed by name and take; deleting moves them to the Trash, never while the session is open
   check(JSON.stringify(s.scan.silent) === JSON.stringify([{ name: 'SPARE_01', take: 1 }]), `silent recordings listed (${JSON.stringify(s.scan.silent)})`);
+  let sr;
   if (pt) {
-    let r = await call('silent', { action: 'delete', names: ['SPARE_01'] });
-    check(r.status === 409 && /session open/.test(r.error), `delete refused while Pro Tools has the session open (${r.error})`);
-    ptState.sessionPath = '/Users/someone/Other/Other.ptx';
-  }
-  let sr = await call('silent', { action: 'delete', names: ['SPARE_01', 'KICK_01'] });
-  if (pt) ptState.sessionPath = path.join(session, 'Session.ptx');
+    // Pro Tools open with this session: a stray clip-list selection (another file) stops it before anything is pressed
+    ptState.strayClipSel = ['rec-KICK_01'];
+    sr = await call('silent', { action: 'delete', names: ['SPARE_01'] });
+    check(sr.status === 200 && !sr.moved.length && /KICK_01\.wav selected/.test(sr.failed[0]?.reason) && !ptState.presses.length,
+      `refused when the clip list has another file selected; nothing pressed or moved (${JSON.stringify(sr)})`);
+    ptState.strayClipSel = [];
+    // then: the take selected on its track only, Clear › Remove, the clip gone, the file to the Trash, the empty track deleted
+    sr = await call('silent', { action: 'delete', names: ['SPARE_01', 'KICK_01'] });
+    check(ptState.presses.length === 1 && ptState.presses[0].button === 'Remove' && ptState.presses[0].clipSel.join() === 'rec-SPARE_01',
+      `Clear › Remove pressed once with only SPARE_01 selected (${JSON.stringify(ptState.presses)})`);
+    check(Number(ptState.sel.in_time) === facts.T1 && Number(ptState.sel.out_time) === facts.T1 + 12 * 48000, `selection is exactly the take (${JSON.stringify(ptState.sel)})`);
+    check(!ptState.clips.some((c) => c.clip_id === 'rec-SPARE_01') && ptState.clips.some((c) => c.clip_id === 'rec-KICK_01'), 'SPARE_01 cleared from the clip list, KICK_01 untouched');
+    check(sr.tracksDeleted?.join() === 'Spare' && ptState.deleted.includes('Spare') && !ptState.deleted.includes('Kick'), `the empty Spare track deleted, nothing else (${JSON.stringify(sr.tracksDeleted)})`);
+    // the session's own recordings leave the stand-in's clip list so the import below starts as before
+    ptState.clips = ptState.clips.filter((c) => !c.clip_id.startsWith('rec-')); ptState.deleted = [];
+  } else sr = await call('silent', { action: 'delete', names: ['SPARE_01', 'KICK_01'] });
   check(sr.status === 200 && sr.moved.join() === 'SPARE_01', `only the silent one is moved, never a recording with audio (${JSON.stringify(sr)})`);
   check(!fs.existsSync(path.join(session, 'Audio Files', 'SPARE_01.wav')) && fs.existsSync(path.join(tmp, 'Trash', 'SPARE_01.wav')), 'SPARE_01 is in the Trash');
   s = await state();

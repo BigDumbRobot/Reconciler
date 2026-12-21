@@ -17,7 +17,7 @@
 // Save points: after a verification and after each reconcile, the whole scan is saved to savepoint.json in the
 // background; it is removed when the app quits normally, so it only brings a scan back after a crash.
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -25,7 +25,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { masterFolders, Scan } from './scan.mjs';
 import { markImported, pendingGroups } from './pending.mjs';
-import { engineReady, ENGINE } from './engine.mjs';
+import { engineReady, ENGINE, PRO_TOOLS_PROCESS } from './engine.mjs';
+import { clearSilent } from './silent.mjs';
 import { ImportRefused, importClips, openSession, planMatch, rowsOf, sessionTracks } from './import.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -195,11 +196,30 @@ const api = {
     if (b.action !== 'delete') { scan.silentDecision = 'kept'; scan.changed(); return [200, { ok: true }]; }
     const names = Array.isArray(b.names) ? b.names.map(String) : [];
     if (!names.length) return [400, { error: 'No recordings chosen.' }];
+    const chosen = scan.silentFiles().filter((f) => names.includes(f.name));
     const open = await openSession(where());
-    if (open === 'this') return [409, { error: 'Pro Tools has this session open: its clips would go offline. Close the session in Pro Tools, then delete again.' }];
-    if (open === 'unknown') return [409, { error: 'Pro Tools is running but didn’t say which session is open. Close the session in Pro Tools, then delete again.' }];
-    const r = scan.trashSilent(names, process.env.RECONCILE_TRASH || path.join(os.homedir(), '.Trash'));
-    log(`silent: ${r.moved.length} moved to the Trash, ${r.failed.length} not`);
+    if (open === 'unknown') return [409, { error: 'Pro Tools is running but didn’t say which session is open. Try again in a moment.' }];
+    let kept = [], tracksDeleted = [], trash = chosen;
+    if (open === 'this') {
+      // Pro Tools stays open: the clips are cleared from its clip list first, then the files go to the Trash
+      let pid = 0;
+      try { pid = Number(execFileSync('/usr/bin/pgrep', ['-f', PRO_TOOLS_PROCESS]).toString().trim().split('\n')[0]); } catch {}
+      try {
+        const r = await clearSilent({ files: chosen.map((f) => f.file), pid, log, ...where() });
+        const ok = new Set([...r.cleared, ...r.notInSession]);
+        trash = chosen.filter((f) => ok.has(f.file));
+        kept = r.kept.map((k) => ({ name: chosen.find((f) => f.file === k.file)?.name ?? path.basename(k.file), reason: k.reason }));
+        tracksDeleted = r.tracksDeleted;
+      } catch (e) {
+        log(`silent: ${e.stack || e}`);
+        return [409, { error: e.message }];
+      }
+    }
+    const r = scan.trashSilent(trash.map((f) => f.name), process.env.RECONCILE_TRASH || path.join(os.homedir(), '.Trash'));
+    r.failed.push(...kept);
+    r.tracksDeleted = tracksDeleted;
+    r.inProTools = open === 'this';
+    log(`silent: ${r.moved.length} moved to the Trash, ${r.failed.length} not; tracks deleted: ${tracksDeleted.join(', ') || 'none'}`);
     return [200, r];
   },
   reveal(b) {
