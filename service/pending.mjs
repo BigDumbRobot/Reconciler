@@ -38,7 +38,7 @@ export function record(sessionDir, clips) {
 /** Every clip Reconciler wrote into this session (imported or not): [{ name, base, tref, frames }]. */
 export function written(sessionDir) {
   const m = read(sessionDir);
-  return Object.entries(m.files).map(([name, e]) => ({ name, base: name.replace(/_[RE]\d+\.wav$/i, ''), tref: e.tref, frames: e.frames }))
+  return Object.entries(m.files).map(([name, e]) => ({ name, base: name.replace(/_[RE]\d+\.wav$/i, ''), tref: e.tref, frames: e.frames, written: e.written ?? '' }))
     .filter((c) => fs.existsSync(path.join(sessionDir, DIR, c.name)));
 }
 

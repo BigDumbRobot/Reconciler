@@ -399,7 +399,8 @@ export class Scan {
   #coveredBy(l, start, len) {
     this.existing ??= written(this.sessionDir);
     const a = l.tref + start, b = a + len;
-    const hit = this.existing.find((c) => c.base === l.base && c.tref <= a && c.tref + c.frames >= b);
+    // the newest clip over it: the one on top in Pro Tools
+    const hit = this.existing.filter((c) => c.base === l.base && c.tref <= a && c.tref + c.frames >= b).sort((x, y) => String(y.written).localeCompare(String(x.written)))[0];
     return hit ? hit.name : null;
   }
 
