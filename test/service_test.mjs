@@ -35,6 +35,18 @@ const check = (ok, what) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`); if
   check(chosen.find((r) => r.key === 'c').dest === 'Overheads' && chosen.find((r) => r.key === 'a').dest === 'new', 'match: the user’s choices stand');
   check(planMatch(rows, tracks, { a: 'Overheads' }).problems.length === 1, 'match: a mono recording onto a stereo track is refused');
   check(likeness('OH L', 'OH R') === 0, 'match: sides never mix');
+  // a stereo recording onto a session that split it into two mono tracks; a stereo track of that name still wins
+  const split = planMatch([{ key: 'f', track: 'AMBI', width: 2 }], [{ name: 'AMBI L', width: 1 }, { name: 'AMBI R', width: 1 }]).rows[0];
+  check(split.split?.join() === 'AMBI L,AMBI R' && split.dest === 'AMBI L + AMBI R' && split.how === 'same name', `match: stereo AMBI onto mono AMBI L + AMBI R (${split.dest})`);
+  const st = planMatch([{ key: 'f', track: 'AMBI', width: 2 }], [{ name: 'AMBI L', width: 1 }, { name: 'AMBI R', width: 1 }, { name: 'AMBI', width: 2 }]).rows[0];
+  check(st.dest === 'AMBI' && !st.split, `match: a stereo AMBI track is used first (${st.dest})`);
+  const lr = planMatch([{ key: 'f', track: 'OH', width: 2 }], [{ name: 'OH Left', width: 1 }, { name: 'OH Right', width: 1 }]).rows[0];
+  check(lr.split?.join() === 'OH Left,OH Right', `match: "Left"/"Right" names too (${lr.dest})`);
+  const used = planMatch([{ key: 'f', track: 'AMBI', width: 2 }, { key: 'g', track: 'AMBI L', width: 1 }], [{ name: 'AMBI L', width: 1 }, { name: 'AMBI R', width: 1 }]).rows;
+  check(used[1].dest === 'AMBI L' && used[0].dest === 'new', `match: a side track already taken by a mono recording isn't shared (${used.map((r) => r.dest)})`);
+  const pick = planMatch([{ key: 'f', track: 'Amb', width: 2 }], [{ name: 'Room 1', width: 1 }, { name: 'Room 2', width: 1 }], { f: 'split:Room 1|Room 2' }).rows[0];
+  check(pick.split?.join() === 'Room 1,Room 2' && pick.how === 'chosen', `match: the user can pick any two mono tracks (${pick.dest})`);
+  check(planMatch([{ key: 'f', track: 'Amb', width: 2 }], [{ name: 'Room 1', width: 1 }, { name: 'Room', width: 2 }], { f: 'split:Room 1|Room' }).problems.length === 1, 'match: a split onto a stereo track is refused');
 }
 
 // ---- the fixture and the service
@@ -56,7 +68,7 @@ if (schemaSrc) {
   execFileSync('defaults', ['write', path.join(fakeApp, 'Contents', 'Info'), 'CFBundleShortVersionString', schema.version]);
   const T = [];
   const add = (name, format) => { const t = { id: `id-${T.length + 1}`, name, index: T.length + 1, type: 'TT_Audio', format, track_attributes: {} }; T.push(t); return t; };
-  add('Kick', 'TF_Mono'); add('Snare', 'TF_Mono'); add('OH', 'TF_Stereo'); add('Room', 'TF_Stereo'); add('Lead Vox', 'TF_Mono'); add('Bass', 'TF_Mono');
+  add('Kick', 'TF_Mono'); add('Snare', 'TF_Mono'); add('OH L', 'TF_Mono'); add('OH R', 'TF_Mono'); add('Room', 'TF_Stereo'); add('Lead Vox', 'TF_Mono'); add('Bass', 'TF_Mono');
   const handlers = {
     GetSessionPath: () => ({ session_path: { path: ptState.sessionPath } }),
     CreateNewTracks: (b) => { const t = add(b.track_name, b.track_format); return { number_of_tracks: 1, created_track_names: [t.name], created_track_ids: [t.id] }; },
@@ -270,18 +282,19 @@ try {
     const plan = await call('import/plan');
     const byTrack = Object.fromEntries(plan.rows.map((x) => [x.track, x]));
     check(byTrack.KICK.dest === 'Kick' && byTrack.KICK.how === 'same name', `preview: KICK → Kick (${byTrack.KICK.dest}, ${byTrack.KICK.how})`);
-    check(byTrack.OH.width === 2 && byTrack.OH.dest === 'OH' && byTrack.OH.how === 'same name', `preview: OH (stereo) → OH (${byTrack.OH.dest}, ${byTrack.OH.how})`);
+    check(byTrack.OH.width === 2 && byTrack.OH.dest === 'OH L + OH R' && byTrack.OH.how === 'same name', `preview: OH (stereo) → the session's mono OH L + OH R (${byTrack.OH.dest}, ${byTrack.OH.how})`);
     // match import, with the user sending KICK to a new track instead
     r = await call('import', { mode: 'match', chosen: { [byTrack.KICK.key]: 'new' } });
     check(r.state === 'done' && r.placed === 4 && r.created.join() === 'KICK Reconciled,ROOM Reconciled,BV Reconciled', `matched import: 4 places; KICK new by choice, ROOM and BV new (no such tracks) (${JSON.stringify(r)})`);
-    const oh = ptState.spots.find((x) => x.track === 'OH');
-    check(oh && oh.clips.map((c) => path.basename(c.file)).join() === 'OH_01 L_R1.wav,OH_01 R_R1.wav', 'OH (stereo) gets L then R together');
+    const oh = ptState.spots.find((x) => x.track === 'OH L'), ohR = ptState.spots.find((x) => x.track === 'OH R');
+    check(oh && ohR && oh.clips.map((c) => path.basename(c.file)).join() === 'OH_01 L_R1.wav' && ohR.clips.map((c) => path.basename(c.file)).join() === 'OH_01 R_R1.wav' && ohR.at === oh.at,
+      `OH: the left side onto OH L, the right onto OH R, at the same place (${oh?.clips.map((c) => path.basename(c.file))} / ${ohR?.clips.map((c) => path.basename(c.file))})`);
     const kick = ptState.spots.find((x) => x.track === 'KICK Reconciled');
     const kickStart = 3 * R - 15 * R < 0 ? 0 : 3 * R - 15 * R;
     check(kick && kick.at === facts.T1 + kickStart, `KICK on its new track at the take's session position + clip start (${kick?.at})`);
     check(oh && oh.at === facts.T1 + 0, `OH clip spotted at sample ${oh?.at}`);
     check(ptState.imports.join() === 'MD_ClipList' && ptState.deleted.length === 0, 'imported to the clip list: no scratch tracks made or deleted');
-    check(ptState.markers.length === 4 && ptState.markers.every((m) => m.number >= 2 && m.number < 32000 && m.location === 'MLC_Track'), `a marker on each track, numbered above the user's (${ptState.markers.map((m) => m.number)})`);
+    check(ptState.markers.length === 5 && ptState.markers.every((m) => m.number >= 2 && m.number < 32000 && m.location === 'MLC_Track'), `a marker on each track, numbered above the user's (${ptState.markers.map((m) => m.number)})`);
     s = await until((x) => x.pending?.clips === 0, 'the import list emptied');
     check(s.pending.clips === 0, 'nothing left to import');
     const man = JSON.parse(fs.readFileSync(path.join(session, 'Reconciled Audio', '.reconcile.json'), 'utf8'));

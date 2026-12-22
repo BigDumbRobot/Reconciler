@@ -293,8 +293,13 @@ async function importFlow() {
 function replan(p, chosen) {
   const taken = new Map();
   const rows = p.rows.map((r) => ({ ...r }));
-  for (const r of rows) if (chosen[r.key] !== undefined) { r.dest = chosen[r.key]; r.how = r.dest === 'new' ? 'new track (chosen)' : 'chosen'; if (r.dest !== 'new') taken.set(r.dest, r); }
-  for (const r of rows) if (chosen[r.key] === undefined && r.dest !== 'new') { if (taken.has(r.dest)) { r.dest = 'new'; r.how = 'no match'; } else taken.set(r.dest, r); }
+  const names = (r) => r.split ?? (r.dest === 'new' ? [] : [r.dest]);
+  for (const r of rows) if (chosen[r.key] !== undefined) {
+    const c = chosen[r.key];
+    if (c.startsWith('split:')) { r.split = c.slice(6).split('|'); r.dest = r.split.join(' + '); } else { r.split = undefined; r.dest = c; }
+    r.how = r.dest === 'new' ? 'new track (chosen)' : 'chosen'; for (const n of names(r)) taken.set(n, r);
+  }
+  for (const r of rows) if (chosen[r.key] === undefined && r.dest !== 'new') { if (names(r).some((n) => taken.has(n))) { r.dest = 'new'; r.split = undefined; r.how = 'no match'; } else for (const n of names(r)) taken.set(n, r); }
   return { ...p, rows };
 }
 function matchOf(r) {
@@ -306,11 +311,21 @@ function matchOf(r) {
 }
 const MATCH_INTRO = '<p class="fine">Each recorded track goes onto the track named under Into. Change any of them; tracks with no match get a new track.</p><div class="match-wrap"></div>';
 function matchTable(p) {
-  const usedBy = new Map(p.rows.filter((r) => r.dest !== 'new').map((r) => [r.dest, r.track]));
+  const usedBy = new Map(p.rows.filter((r) => r.dest !== 'new').flatMap((r) => (r.split ?? [r.dest]).map((n) => [n, r.track])));
+  const key = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+  // a stereo recording can also go onto two mono tracks named "<track> L" / "<track> R" (each side on its own)
+  const pairs = (r) => {
+    if (r.width !== 2) return [];
+    const mono = p.tracks.filter((t) => t.width === 1), find = (ws) => mono.find((t) => ws.some((w) => key(t.name) === key(`${r.track} ${w}`)));
+    const l = find(['L', 'Left', 'Lt']), rt = find(['R', 'Right', 'Rt']);
+    const out = l && rt ? [[l.name, rt.name]] : [];
+    if (r.split && !out.some(([a, b]) => a === r.split[0] && b === r.split[1])) out.push(r.split);
+    return out;
+  };
   return `<table class="match-table"><thead><tr><th>Recorded track</th><th>Sections</th><th>Match</th><th>Into</th></tr></thead><tbody>${p.rows.map((r) => {
     const [k, label] = matchOf(r), fits = p.tracks.filter((t) => t.width === r.width);
     return `<tr><td><b>${esc(r.track)}</b> <span class="fine">${r.width === 2 ? 'stereo' : 'mono'}</span></td><td>${r.clips}</td><td><span class="match m-${k}">${esc(label)}</span></td>
-      <td><select data-key="${esc(r.key)}"><option value="new" ${r.dest === 'new' ? 'selected' : ''}>New track</option><optgroup label="Session tracks">${fits.map((t) => `<option value="${esc(t.name)}" ${t.name === r.dest ? 'selected' : ''}>${esc(t.name)}${usedBy.has(t.name) && t.name !== r.dest ? ` (${esc(usedBy.get(t.name))})` : ''}</option>`).join('')}</optgroup></select></td></tr>`;
+      <td><select data-key="${esc(r.key)}"><option value="new" ${r.dest === 'new' ? 'selected' : ''}>New track</option>${pairs(r).length ? `<optgroup label="Two mono tracks (L and R)">${pairs(r).map(([a, b]) => `<option value="split:${esc(a)}|${esc(b)}" ${r.split?.[0] === a && r.split?.[1] === b ? 'selected' : ''}>${esc(a)} + ${esc(b)}</option>`).join('')}</optgroup>` : ''}<optgroup label="Session tracks">${fits.map((t) => `<option value="${esc(t.name)}" ${t.name === r.dest ? 'selected' : ''}>${esc(t.name)}${usedBy.has(t.name) && t.name !== r.dest ? ` (${esc(usedBy.get(t.name))})` : ''}</option>`).join('')}</optgroup></select></td></tr>`;
   }).join('')}</tbody></table>`;
 }
 

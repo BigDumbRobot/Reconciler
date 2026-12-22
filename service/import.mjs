@@ -28,6 +28,7 @@ export class ImportRefused extends Error {}
 // ---- names: from Setup Sheets (array-crew server/src/studio/planner.js), kept identical
 const lc = (s) => String(s ?? '').toLowerCase();
 const norm = (s) => lc(s).replace(/[^a-z0-9]/g, '');
+const SIDE_NAMES = { L: ['L', 'Left', 'Lt'], R: ['R', 'Right', 'Rt'] };
 const digits = (s) => (String(s).match(/\d+/g) || []).join(',');
 function similar(a, b) {
   const x = norm(a), y = norm(b);
@@ -76,10 +77,23 @@ export function planMatch(rows, tracks, chosen = {}) {
   const out = rows.map((r) => ({ ...r, dest: null, how: null }));
   const free = (t, r) => !claimed.has(t.name) && t.width === r.width;
   const claim = (r, t, how) => { claimed.set(t.name, r); r.dest = t.name; r.how = how; };
+  // a stereo recording onto two mono tracks (a session that split it): "<track> L" and "<track> R"
+  const claimSplit = (r, l, rt, how) => { claimed.set(l.name, r); claimed.set(rt.name, r); r.dest = `${l.name} + ${rt.name}`; r.split = [l.name, rt.name]; r.how = how; };
+  const monoPair = (r) => {
+    const side = (want) => pool.find((p) => p.width === 1 && !claimed.has(p.name) && SIDE_NAMES[want].some((w) => norm(p.name) === norm(`${r.track} ${w}`)));
+    const l = side('L'), rt = side('R');
+    return l && rt ? [l, rt] : null;
+  };
   for (const r of out) {
     const c = chosen[r.key];
     if (c === undefined) continue;
     if (c === 'new') { r.dest = 'new'; r.how = 'new track (chosen)'; continue; }
+    if (String(c).startsWith('split:')) {
+      const [a, b] = String(c).slice(6).split('|'), l = pool.find((p) => p.name === a), rt = pool.find((p) => p.name === b);
+      if (r.width !== 2 || !l || !rt || l.width !== 1 || rt.width !== 1) { problems.push(`“${r.track}”: “${a}” and “${b}” aren’t two mono tracks for its two sides`); continue; }
+      if (claimed.has(l.name) || claimed.has(rt.name)) { problems.push(`“${claimed.has(l.name) ? l.name : rt.name}” is picked for two tracks`); continue; }
+      claimSplit(r, l, rt, 'chosen'); continue;
+    }
     const t = pool.find((p) => p.name === c);
     if (!t) { problems.push(`“${r.track}”: the session has no track “${c}”`); continue; }
     if (t.width !== r.width) { problems.push(`“${r.track}” is ${r.width === 2 ? 'stereo' : 'mono'}, “${c}” isn’t`); continue; }
@@ -88,6 +102,7 @@ export function planMatch(rows, tracks, chosen = {}) {
   }
   for (const r of out.filter((x) => !x.dest)) { const t = pool.find((p) => free(p, r) && lc(p.name) === lc(r.track)); if (t) claim(r, t, 'same name'); }
   for (const r of out.filter((x) => !x.dest)) { const t = pool.find((p) => free(p, r) && norm(p.name) === norm(r.track)); if (t) claim(r, t, 'same name'); }
+  for (const r of out.filter((x) => !x.dest && x.width === 2)) { const pr = monoPair(r); if (pr) claimSplit(r, ...pr, 'same name'); }
   const cands = [];
   for (const [ri, r] of out.entries()) if (!r.dest) for (const [i, p] of pool.entries()) if (free(p, r)) {
     const sc = likeness(p.name, r.track);
@@ -233,7 +248,8 @@ export async function importClips({ groups, mode, chosen = {}, log = () => {}, .
     }
     if (created.length) tracks = await trackList(ptsl);
     const byName = new Map(tracks.map((t) => [t.name, t]));
-    const destOf = new Map(plan.rows.map((r) => [r.key, byName.get(r.dest)]));
+    // a split row's two mono tracks, L then R; otherwise the one track
+    const destOf = new Map(plan.rows.map((r) => [r.key, r.split ? r.split.map((n) => byName.get(n)) : byName.get(r.dest)]));
 
     // the clips: to the clip list; onto scratch tracks only if Pro Tools doesn't list them that way
     const files = groups.flatMap((g) => g.files.map((f) => path.resolve(f)));
@@ -278,23 +294,29 @@ export async function importClips({ groups, mode, chosen = {}, log = () => {}, .
 
     const placed = [], unplaced = [];
     for (const g of groups) {
-      const t = destOf.get(`${g.track}|${g.files.length}`);
+      const dest = destOf.get(`${g.track}|${g.files.length}`);
       const clipIds = g.files.map((f) => ids.get(path.resolve(f)));
-      if (!t) { unplaced.push({ group: g, reason: 'its track couldn’t be made' }); continue; }
+      if (!dest || (Array.isArray(dest) && dest.some((x) => !x))) { unplaced.push({ group: g, reason: 'its track couldn’t be made' }); continue; }
       if (clipIds.some((x) => !x)) { unplaced.push({ group: g, reason: 'Pro Tools didn’t list the imported clip' }); continue; }
+      // [track, its clips]: the stereo pair onto one stereo track, or each side onto its own mono track
+      const spots = Array.isArray(dest) ? dest.map((t, k) => [t, [clipIds[k]]]) : [[dest, clipIds]];
       try {
-        await assertStopped(ptsl);
-        await ptsl.call('CId_SpotClipsByID', { src_clips: clipIds, dst_track_id: t.id,
-          dst_location_data: { location_type: 'SLType_Start', location_options: 'TOOptions_Samples', location: { location: String(g.tref), time_type: 'TLType_Samples' } } });
-        placed.push({ group: g, track: t.name });
+        for (const [t, src] of spots) {
+          await assertStopped(ptsl);
+          await ptsl.call('CId_SpotClipsByID', { src_clips: src, dst_track_id: t.id,
+            dst_location_data: { location_type: 'SLType_Start', location_options: 'TOOptions_Samples', location: { location: String(g.tref), time_type: 'TLType_Samples' } } });
+        }
+        placed.push({ group: g, track: spots.map(([t]) => t.name).join(' + ') });
       } catch (e) {
         if (e instanceof ImportRefused) throw e;
         unplaced.push({ group: g, reason: e.message }); continue;
       }
-      try {
-        await ptsl.call('CId_CreateMemoryLocation', { number: marker(), name: `Reconciled ${g.track}`, start_time: String(g.tref), end_time: String(g.tref + g.frames),
-          time_properties: 'TP_Selection', reference: 'MLR_Absolute', location: 'MLC_Track', track_name: t.name, comments: g.note ?? '' });
-      } catch (e) { log(`marker not added on ${t.name}: ${e.message}`); }
+      for (const [t] of spots) {
+        try {
+          await ptsl.call('CId_CreateMemoryLocation', { number: marker(), name: `Reconciled ${g.track}`, start_time: String(g.tref), end_time: String(g.tref + g.frames),
+            time_properties: 'TP_Selection', reference: 'MLR_Absolute', location: 'MLC_Track', track_name: t.name, comments: g.note ?? '' });
+        } catch (e) { log(`marker not added on ${t.name}: ${e.message}`); }
+      }
     }
     if (scratch.length) {
       await assertStopped(ptsl);
