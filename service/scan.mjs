@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runEngine } from './engine.mjs';
 import { copyFile, copyTargets, readSpeed, SLOW_MBPS } from './drives.mjs';
-import { record } from './pending.mjs';
+import { record, written } from './pending.mjs';
 
 /** The drive a path is on, by name ("SD CARD"; "This Mac" for the startup disk). */
 function volumeName(p) { const m = /^\/Volumes\/([^/]+)/.exec(p); return m ? m[1] : 'This Mac'; }
@@ -30,14 +30,21 @@ const MIN_FIX = 8;
 /** A checked line's verdict from its events: red only for what Reconcile can repair. A master "skip" (audio the backup
  *  has and the master lacks) is grey too: on a card that lags one channel for a while it is the card's fault. */
 function classify(l) {
-  // repairs only on a sample-exact lock: a near-silent track placed by another take's position proves nothing
-  if (l.pair?.state === 'exact' && l.events.some((e) => FIXABLE.has(e.kind) && e.len >= MIN_FIX)) return 'errors';
-  if (l.events.some((e) => e.kind === 'master_differs' || e.kind === 'master_skip' || FIXABLE.has(e.kind))) return 'differs';
-  if (l.events.some((e) => BACKUP_KINDS.has(e.kind))) return 'backupErrors';
+  const holes = l.holes ?? [];
+  // the walk's events inside a dropout are the dropout itself
+  const evs = l.events.filter((e) => !holes.some((h) => overlaps([h.start, h.start + h.len], [e.start, e.start + Math.max(1, e.len)])));
+  // a dropout in the master is an error on its own: no backup needed to see it, none needed to fill it
+  if (holes.some((h) => !h.covered)) return 'errors';
+  // other repairs only on a sample-exact lock: a near-silent track placed by another take's position proves nothing
+  if (l.pair?.state === 'exact' && evs.some((e) => FIXABLE.has(e.kind) && e.len >= MIN_FIX && !e.covered)) return 'errors';
+  if (evs.some((e) => !e.covered && (e.kind === 'master_differs' || e.kind === 'master_skip' || FIXABLE.has(e.kind)))) return 'differs';
+  if (holes.length || evs.some((e) => e.covered)) return 'repaired';
+  if (evs.some((e) => BACKUP_KINDS.has(e.kind))) return 'backupErrors';
   return 'clean';
 }
 const BACKUP_KINDS = new Set(['backup_silence', 'backup_held', 'backup_missing', 'backup_skip']);
 const MAX_ATTEMPTS = 3;
+const FILL_RADIUS = 4096;                          // samples either side of the expected place a hole's audio is looked for
 const AUDIO = /\.(wav|bwf)$/i;
 
 // ------------------------------------------------------------------------------------------------ helpers
@@ -57,6 +64,12 @@ export function parseName(base) {
   const m = /^(.*?)_(\d+)(?:-\d+)*(?:([ .])([LR]|\d+))?$/.exec(base);
   if (!m) return { track: base, side: '', stem: base };
   return { track: m[1], side: m[4] ?? '', stem: m[4] ? `${m[1]} ${m[4]}` : m[1] };
+}
+export function describeHole(h, rate, others = 0) {
+  const at = fmtTime(h.start, rate), len = fmtLen(h.len, rate);
+  const also = others ? `; at the same moment on ${others} other track${others === 1 ? '' : 's'} of this take` : '';
+  const done = h.covered ? ` (repaired: ${h.covered})` : '';
+  return `Dropout: ${len} of digital silence inside the audio at ${at}${also}${done}`;
 }
 export function describe(ev, rate) {
   const at = fmtTime(ev.start, rate), len = fmtLen(ev.len || ev.amount || 0, rate);
@@ -80,6 +93,7 @@ export function regions(ranges, pad, max) {
   return out;
 }
 const overlaps = (a, b) => a[0] < b[1] && b[0] < a[1];
+const openHoles = (l) => (l.holes ?? []).filter((h) => !h.covered).map((h) => [h.start, h.start + h.len]);
 
 function listAudio(dir, recursive, depth = 0, out = []) {
   let entries;
@@ -329,7 +343,7 @@ export class Scan {
     for (const id of ids) {
       const l = this.lines[id], h = this.hints.get(l.stem);
       job += h ? `track ${id} ${l.ch} ${h.b} ${h.ch} ${Math.round(h.K + l.tref)} ${l.file}\n` : `track ${id} ${l.ch} -1 0 0 ${l.file}\n`;
-      if (mode === 'verify') { l.verify = { state: 'running', p: 0 }; l.segs = []; l.events = []; }
+      if (mode === 'verify') { l.verify = { state: 'running', p: 0 }; l.segs = []; l.events = []; l.holes = []; }
     }
     this.changed();
     const done = new Set();
@@ -342,18 +356,26 @@ export class Scan {
         }
         const l = this.lines[o.t]; if (!l) return;
         if (o.error) { l.verify = { state: 'failed', p: 1, reason: `Can’t read this file: ${o.error}` }; done.add(o.t); return; }
+        if (o.hole) { if (mode === 'verify') { l.holes.push({ ...o.hole, covered: this.#coveredBy(l, o.hole.start, o.hole.len) }); } return; }
         if (o.pair) {
           pairs.set(o.t, o.pair);
           if (mode !== 'verify') return;
           l.pair = o.pair;
           const s = o.pair.state;
-          if (s === 'none') { l.verify = { state: 'notfound', p: 1 }; done.add(o.t); }
+          // not walked against the backup: its own dropouts still count
+          const walked = s === 'exact' || (s === 'silent' && o.pair.hinted);
+          if (!walked && l.holes.length) { l.verify = { state: classify(l), p: 1 }; done.add(o.t); }
+          else if (s === 'none') { l.verify = { state: 'notfound', p: 1 }; done.add(o.t); }
           else if (s === 'silent' && !o.pair.hinted) { l.verify = { state: 'silent', p: 1 }; done.add(o.t); }
           else if (s === 'approx') { l.verify = { state: 'approx', p: 1 }; done.add(o.t); }
           return;
         }
         if (o.seg) { l.segs.push(o.seg); return; }
-        if (o.ev) { const e = o.ev; if (FIXABLE.has(e.kind) && e.len < MIN_FIX) e.kind = 'master_differs'; l.events.push(e); return; }
+        if (o.ev) {
+          const e = o.ev; if (FIXABLE.has(e.kind) && e.len < MIN_FIX) e.kind = 'master_differs';
+          if (FIXABLE.has(e.kind)) e.covered = this.#coveredBy(l, e.start, e.len);
+          l.events.push(e); return;
+        }
         if (o.done) {
           done.add(o.t);
           l.verify = { state: classify(l), p: 1, compared: o.done.compared };
@@ -373,15 +395,23 @@ export class Scan {
     return pairs;
   }
 
+  /** The clip already in <session>/Reconciled Audio that replaces [start, start+len) of this line, by name. */
+  #coveredBy(l, start, len) {
+    this.existing ??= written(this.sessionDir);
+    const a = l.tref + start, b = a + len;
+    const hit = this.existing.find((c) => c.base === l.base && c.tref <= a && c.tref + c.frames >= b);
+    return hit ? hit.name : null;
+  }
+
   summaryNow() { return this.#summary(); }
   #summary() {
-    const c = { clean: 0, errors: 0, differs: 0, backupErrors: 0, notfound: 0, silent: 0, approx: 0, failed: 0 };
+    const c = { clean: 0, repaired: 0, errors: 0, differs: 0, backupErrors: 0, notfound: 0, silent: 0, approx: 0, failed: 0 };
     for (const l of this.lines) c[l.verify.state] = (c[l.verify.state] ?? 0) + 1;
     return { ...c, total: this.lines.length };
   }
 
   // ---------------------------------------------------------------------------------------------- repairs
-  canReconcile(l) { return l && l.verify.state === 'errors' && l.events.some((e) => FIXABLE.has(e.kind)) && ['none', 'failed'].includes(l.repair.state); }
+  canReconcile(l) { return l && l.verify.state === 'errors' && (openHoles(l).length || l.events.some((e) => FIXABLE.has(e.kind) && !e.covered)) && ['none', 'failed'].includes(l.repair.state); }
   canRepairBackup(l) { return l && ['errors', 'differs', 'backupErrors'].includes(l.verify.state) && l.events.some((e) => BACKUP_KINDS.has(e.kind)) && ['none', 'failed'].includes(l.backupRepair.state); }
 
   reconcile(id) { const l = this.lines[id]; if (!this.canReconcile(l)) return false; l.repair = { state: 'queued', p: 0, files: [], reason: '' }; this.queue.push({ id, kind: 'master' }); this.#work(); return true; }
@@ -439,19 +469,21 @@ export class Scan {
     const members = partner ? (l.side === 'L' ? [l, partner] : [partner, l]) : [l];
     const plan = members.map((m) => {
       const misses = m.events.filter((e) => e.kind === 'backup_missing' || e.kind === 'backup_skip').map((e) => [e.start, e.start + e.len]);
-      const spans = m.events.filter((e) => FIXABLE.has(e.kind)).map((e) => [e.start, e.start + e.len]);
+      const holes = openHoles(m);
+      // a dropout is filled by `fill` (placed by the audio around it, any level); the walk's span for it is the same fault
+      const spans = m.events.filter((e) => FIXABLE.has(e.kind) && !e.covered).map((e) => [e.start, e.start + e.len]).filter((s) => !holes.some((h) => overlaps(s, h)));
       const unfixable = m.events.filter((e) => e.kind === 'master_skip').map(() => 'the master is missing audio the backup has (it can’t be filled in place)');
       const good = [];
       for (const s of spans) (misses.some((x) => overlaps(s, x)) ? unfixable.push('the backup has no audio there either') : good.push(s));
       const fixing = m.verify.state === 'errors' && ['queued', 'none', 'failed'].includes(m.repair.state);
-      return { m, misses, good: fixing ? good : [], unfixable: fixing ? unfixable : [], fixing, fixed: 0 };
+      return { m, misses, holes: fixing ? holes : [], good: fixing ? good : [], unfixable: fixing ? unfixable : [], fixing, fixed: 0, estimated: 0, notes: [] };
     });
     for (const p of plan) if (p.fixing) { p.m.repair = { state: 'running', p: 0, files: p.m.repair.files ?? [], reason: '' }; }
     this.changed();
     const ref = plan.find((p) => this.#backupOf(p.m));
-    if (!ref) { for (const p of plan) if (p.fixing) { p.m.repair.state = 'unable'; p.m.repair.reason = 'This track’s place in the backup isn’t known.'; } return; }
+    if (!ref && !plan.some((p) => p.holes.length)) { for (const p of plan) if (p.fixing) { p.m.repair.state = 'unable'; p.m.repair.reason = 'This track’s place in the backup isn’t known.'; } return; }
     const frames = Math.min(...members.map((m) => m.frames));
-    const regs = regions(plan.flatMap((p) => p.good), HANDLE_S * l.rate, frames);
+    const regs = regions(plan.flatMap((p) => [...p.good, ...p.holes]), HANDLE_S * l.rate, frames);
     const outDir = path.join(this.sessionDir, 'Reconciled Audio');
     fs.mkdirSync(outDir, { recursive: true });
     const setP = (v) => { for (const p of plan) if (p.fixing) p.m.repair.p = v; this.changed(); };
@@ -460,9 +492,27 @@ export class Scan {
       const group = `${l.take}|${l.track}|${l.side ? 'st' : l.id}|${cs}`;
       const written = []; let fail = null;
       for (let j = 0; j < plan.length && !fail; j++) {
-        const p = plan[j], m = p.m, inside = p.good.filter((s) => overlaps(s, [cs, ce]));
+        const p = plan[j], m = p.m, inside = p.good.filter((s) => overlaps(s, [cs, ce])), hin = p.holes.filter((s) => overlaps(s, [cs, ce]));
+        if (hin.length) {
+          // dropouts (and any other silence of this track in the same stretch): the fill finds the backup's copy itself
+          const res = await this.#fill(m, [...hin, ...inside].sort((x, y) => x[0] - y[0]), cs, ce, (v) => setP((k + (j + v) / plan.length) / regs.length));
+          if (!res.ok) { fail = res; break; }
+          p.estimated += res.estimate; p.notes.push(...res.notes);
+          written.push({ p, file: { path: res.path, start: cs, end: ce, tref: m.tref + cs, frames: ce - cs, group, side: m.side, track: m.track, spans: res.backup + res.estimate,
+            kinds: res.estimate ? ['dropout', 'estimated'] : ['dropout'] } });
+          for (const x of res.unfilled) p.unfixable.push(x);
+          continue;
+        }
         if (inside.length && !this.#backupOf(m)) { fail = { reason: 'this track’s place in the backup isn’t known', unable: true }; break; }
-        const b = this.#backupOf(m) ?? this.#backupOf(ref.m), bch = this.#backupOf(m) ? m.pair.ch : ref.m.pair.ch;
+        const rb = this.#backupOf(m) ? m : ref?.m ?? plan.find((q) => this.#backupOf(q.m))?.m;
+        const b = rb ? this.#backupOf(rb) : null, bch = rb?.pair.ch;
+        if (!b) {                                                   // a stereo partner with nothing to fix and no backup: a plain copy of the master
+          const out = freeName(outDir, m.base, 'R', this.outputs);
+          const res = await this.#fill(m, [], cs, ce, () => {}, out);
+          if (!res.ok) { fail = res; break; }
+          written.push({ p, file: { path: res.path, start: cs, end: ce, tref: m.tref + cs, frames: ce - cs, group, side: m.side, track: m.track, spans: 0, kinds: [] } });
+          continue;
+        }
         const out = freeName(outDir, m.base, 'R', this.outputs);
         let job = `master ${m.ch} ${m.file}\nbackup ${bch} ${b.read ?? b.path}\n`;
         for (const s of m.segs) job += `seg ${s.at} ${s.off}\n`;
@@ -476,7 +526,7 @@ export class Scan {
       }
       if (fail) {
         for (const w of written) { try { fs.rmSync(w.file.path); } catch {} this.outputs.delete(w.file.path); }
-        for (const p of plan) { const n = p.good.filter((s) => overlaps(s, [cs, ce])).length; for (let i = 0; i < n; i++) p.unfixable.push(fail.reason || 'the clip could not be written'); }
+        for (const p of plan) { const n = [...p.good, ...p.holes].filter((s) => overlaps(s, [cs, ce])).length; for (let i = 0; i < n; i++) p.unfixable.push(fail.reason || 'the clip could not be written'); }
         continue;
       }
       for (const w of written) { w.p.m.repair.files.push(w.file); w.p.fixed += w.file.spans; }
@@ -486,11 +536,58 @@ export class Scan {
     for (const p of plan) {
       if (!p.fixing) continue;
       const R = p.m.repair; R.p = 1;
-      if (!p.unfixable.length) { R.state = 'done'; R.reason = `${p.fixed} section${p.fixed === 1 ? '' : 's'} replaced from the backup and checked`; continue; }
+      const est = p.estimated ? `; ${p.estimated} of them estimated from the audio either side (${[...new Set(p.notes)].join('; ')}): a close guess, not the original audio` : '';
+      if (!p.unfixable.length) { R.state = 'done'; R.reason = `${p.fixed} section${p.fixed === 1 ? '' : 's'} filled and checked${p.estimated === p.fixed ? '' : ' (from the backup, sample-exact' + (p.estimated ? ', where it has them)' : ')')}${est}`; continue; }
       R.state = 'unable';
       const why = [...new Set(p.unfixable)].join('; ');
-      R.reason = p.fixed ? `Fixed ${p.fixed} of ${p.fixed + p.unfixable.length} sections. The rest: ${why}.` : `${why[0].toUpperCase()}${why.slice(1)}.`;
+      R.reason = p.fixed ? `Fixed ${p.fixed} of ${p.fixed + p.unfixable.length} sections${est}. The rest: ${why}.` : `${why[0].toUpperCase()}${why.slice(1)}.`;
     }
+  }
+
+  /** Where line m's audio may sit in the backup near master sample `at`: its own place, the place its microphone had
+   *  in other takes, then every backup channel at the place the take's sample-exact tracks have (a multitrack card
+   *  records all its files together). [{ b, ch, off }] (backup = master + off), best first, no repeats. */
+  #candidates(m, at) {
+    const out = [], seen = new Set();
+    const add = (b, ch, off) => { if (!b || off === undefined || Number.isNaN(off)) return; const k = `${b.idx}|${ch}|${Math.round(off / 512)}`; if (seen.has(k)) return; seen.add(k); out.push({ b, ch, off: Math.round(off) }); };
+    const offAt = (x) => { let o = x.pair?.off; for (const s of x.segs ?? []) if (s.at <= at) o = s.off; return o; };
+    if (m.pair && ['exact', 'approx', 'silent'].includes(m.pair.state) && m.pair.backup !== undefined) add(this.#backupOf(m), m.pair.ch, offAt(m));
+    const h = this.hints?.get(m.stem); if (h) add(this.backups.find((b) => b.idx === h.b), h.ch, h.K + m.tref);
+    const fam = this.lines.filter((x) => x !== m && x.take === m.take && x.pair?.state === 'exact');
+    const offs = [...new Set(fam.map(offAt).filter((o) => o !== undefined))];
+    for (const off of offs) for (const b of this.backups) for (let c = 0; c < (b.info?.channels ?? 1); c++) add(b, c, off);
+    return out;
+  }
+
+  /** One clip of line m over [cs, ce) with `holes` filled (from a backup, else estimated up to 10 ms); checked on disk. */
+  async #fill(m, holes, cs, ce, onP, fixedOut) {
+    const tmp = fixedOut ?? path.join(this.sessionDir, 'Reconciled Audio', `.${m.base}.fill.wav`);
+    let job = `master ${m.ch} ${m.file}\n`;
+    for (const [a, b] of holes) job += `hole ${a} ${b - a}\n`;
+    if (!holes.length) job += `hole ${cs} 0\n`;
+    const cands = holes.length ? this.#candidates(m, holes[0][0]) : [];
+    for (const c of cands) job += `cand ${c.ch} ${c.off} ${FILL_RADIUS} ${c.b.read ?? c.b.path}\n`;
+    job += `clip ${cs} ${ce}\ntref ${m.tref + cs}\nout ${tmp}\n`;
+    if (!holes.length) {                                         // a plain copy: the repair command with nothing to replace
+      const b = this.backups[0];
+      const r = await this.#clip(`master ${m.ch} ${m.file}\nbackup 0 ${b.read ?? b.path}\nclip ${cs} ${ce}\nmode master\ntref ${m.tref + cs}\nout ${tmp}\n`, onP);
+      return r.ok ? { ok: true, path: tmp, backup: 0, estimate: 0, notes: [], unfilled: [] } : r;
+    }
+    let last = null; const per = [];
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      per.length = 0;
+      const r = await runEngine(['fill'], { stdin: job, signal: this.abort.signal, onLine: (o) => { if (o.p !== undefined) onP(o.p); if (o.hole) per.push(o.hole); } });
+      last = r.lines.at(-1) ?? { ok: false, reason: r.stderr || 'the engine gave no answer' };
+      if (last.ok || last.unable || this.abort.signal.aborted) break;
+      this.log(`fill attempt ${attempt} failed: ${last.reason}`);
+    }
+    if (!last.ok) return { ok: false, unable: !!last.unable, reason: last.reason };
+    const final = freeName(path.join(this.sessionDir, 'Reconciled Audio'), m.base, last.estimate ? 'E' : 'R', this.outputs);
+    fs.renameSync(tmp, final);
+    const notes = per.filter((h) => h.source === 'estimate').map((h) => h.same ? 'the backup has the same hole' : 'no backup copy of it was found');
+    const unfilled = per.filter((h) => h.source === 'none').map((h) => h.why);
+    this.log(`fill ${path.basename(final)}: ${per.map((h) => `${h.start}+${h.len} ${h.source}${h.ch !== undefined ? ` (${path.basename(cands[h.cand].b.path)} ch ${h.ch}, off ${h.off})` : ''}`).join('; ')}`);
+    return { ok: true, path: final, backup: last.backup, estimate: last.estimate, notes, unfilled };
   }
 
   async #repairBackupLine(l) {
@@ -535,7 +632,7 @@ export class Scan {
     // a repair cut short by the quit is offered again
     for (const l of s.lines) for (const r of [l.repair, l.backupRepair]) if (['queued', 'running'].includes(r.state)) { r.state = 'none'; r.p = 0; }
     s.reconcilePass = { ...s.reconcilePass, active: false };
-    for (const l of s.lines) if (['errors', 'differs', 'backupErrors', 'clean'].includes(l.verify.state)) {
+    for (const l of s.lines) if (['errors', 'differs', 'backupErrors', 'clean', 'repaired'].includes(l.verify.state) || (l.holes ?? []).length) {
       for (const e of l.events) if (FIXABLE.has(e.kind) && e.len < MIN_FIX) e.kind = 'master_differs';
       l.verify = { ...l.verify, state: classify(l) };
     }
@@ -556,12 +653,23 @@ export class Scan {
       lines: this.lines.map((l) => ({
         id: l.id, name: l.name, take: l.take ?? null, verify: l.deleted ? { state: 'deleted', p: 1 } : l.verify,
         pair: l.pair ? { state: l.pair.state, ch: l.pair.ch, backup: this.backups.find((b) => b.idx === l.pair.backup) ? path.basename(this.backups.find((b) => b.idx === l.pair.backup).path) : null } : null,
-        master: this.#list(l, MASTER_KINDS), backup: this.#list(l, BACKUP_KINDS),
+        master: this.#masterList(l), backup: this.#list(l, BACKUP_KINDS),
         canReconcile: this.canReconcile(l), canRepairBackup: this.canRepairBackup(l),
         repair: { state: l.repair.state, p: l.repair.p, reason: l.repair.reason, files: l.repair.files.length },
         backupRepair: { state: l.backupRepair.state, p: l.backupRepair.p, reason: l.backupRepair.reason, files: l.backupRepair.files.length },
       })),
     };
+  }
+  #masterList(l) {
+    const holes = l.holes ?? [];
+    const others = (h) => {
+      const at = l.tref + h.start;
+      return this.lines.filter((x) => x !== l && x.take === l.take && (x.holes ?? []).some((y) => Math.abs(x.tref + y.start - at) <= 48)).length;
+    };
+    const items = [...holes.filter((h) => !h.covered), ...holes.filter((h) => h.covered)].map((h) => describeHole(h, l.rate, others(h)));
+    const evs = l.events.filter((e) => MASTER_KINDS.has(e.kind) && !holes.some((h) => overlaps([h.start, h.start + h.len], [e.start, e.start + Math.max(1, e.len)])));
+    const all = [...items, ...evs.map((e) => describe(e, l.rate) + (e.covered ? ` (repaired: ${e.covered})` : ''))];
+    return { count: all.length, items: all.slice(0, 6) };
   }
   #list(l, kinds) {
     const evs = l.events.filter((e) => kinds.has(e.kind));

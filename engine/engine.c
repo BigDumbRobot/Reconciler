@@ -6,6 +6,7 @@
 //   reconcile-engine quick  < job.txt          the quick look: pair and compare by envelopes only (no audio read)
 //   reconcile-engine take   < job.txt          pair a take's master tracks inside the backup, then verify them
 //   reconcile-engine repair < job.txt          write one repair clip and verify it
+//   reconcile-engine fill   < job.txt          fill dropouts in one clip: from the backup when it has them, else estimated
 //   reconcile-engine rspeed <file> <MB>          uncached sequential read speed from the file's middle: {"mbps":x}
 //   reconcile-engine wspeed <dir> <MB>           uncached write speed of a test file in <dir> (removed): {"mbps":x}
 //
@@ -21,6 +22,8 @@
 //   {"t":id,"ev":{"kind":..,"start":s,"len":n,"runs":k,"peakDb":d}}
 //      kinds: master_silence, master_held, master_differs (the master is wrong); backup_silence, backup_held,
 //      backup_missing, backup_skip (the backup is wrong); master_skip (the backup has audio the master lacks)
+//   {"t":id,"hole":{"start":s,"len":n,"db":d}}  a dropout in the master itself, found with or without a backup: 8 or
+//      more samples of exact zero with audio (any level) in the 10 ms before and after. Every track, paired or not.
 //   {"p":0.42}                                  take progress;  {"t":id,"done":{"compared":n,"mismatched":m}}
 //
 // quick job: like take (backup/env lines), plus per track `tenv <envFile>` (the master's own envelope) after its
@@ -34,6 +37,16 @@
 //   span <start> <len> (replace from the backup; mode master)  /  clip <start> <end>  /  mode master|backup
 //   tref <n>  /  tol <n>  /  out <path>
 // repair output: {"p":x} then {"ok":true,"frames":n} or {"ok":false,"unable":true|false,"reason":"..."}
+//
+// fill job:
+//   master <ch> <path>  /  hole <start> <len> (repeated)  /  cand <ch> <off> <radius> <path> (repeated: a backup
+//   channel where the master's audio may sit, backup = master + off ± radius)  /  clip <start> <end>  /  tref <n>
+//   est 0|1 (estimate holes the backup can't fill; default 1)  /  out <path>
+// Each hole is placed in a backup by the audio either side of it (sample-exact, any level), and taken from there
+// unless the backup has the same hole. Otherwise, up to 10 ms, it is estimated from the audio either side (an
+// autoregressive interpolation: plausible, never the original). Everything else in the clip is the master, bit for bit.
+// fill output: {"hole":{"start":s,"len":n,"source":"backup|estimate|none","why":"..."[,"ch":c,"off":o]}} per hole,
+//   then {"ok":true,"frames":n,"backup":k,"estimate":j,"none":z} or {"ok":false,"unable":true|false,"reason":"..."}
 #include "wav.h"
 #include <math.h>
 #include <stdint.h>
@@ -242,19 +255,56 @@ static long tol_for(const wav_t *a, const wav_t *b) {
     long t = 2L << (24 - m); return t > baseTol ? t : baseTol;
 }
 
-// Master envelope and two loud spots close together (so a backup skip rarely falls between them).
+// ---- dropouts in the master itself: runs of exact zero inside audio, at any level (the backup isn't needed)
+#define HOLE_MIN 8                // samples of exact zero
+#define HOLE_CTX 480              // audio wanted within 10 ms either side
+#define HOLE_AUD 8                // "audio": above 8 steps on the 24-bit scale (about -120 dBFS)
+typedef struct { int64_t at, len, end; long before, after; } hole_t;
+typedef struct { int64_t run, runAt, lastAud; long ring[512]; int ri; hole_t pend[32]; int np; long out; } hscan_t;
+static void hole_emit(int id, hscan_t *h, const hole_t *q) {
+    if (++h->out > 2000) return;
+    long pk = q->before > q->after ? q->before : q->after;
+    printf("{\"t\":%d,\"hole\":{\"start\":%lld,\"len\":%lld,\"db\":%.1f}}\n", id, (long long)q->at, (long long)q->len, db24((double)pk));
+}
+static void hole_scan(int id, hscan_t *h, const int32_t *x, long n, int64_t pos) {
+    for (long i = 0; i < n; i++) {
+        int64_t idx = pos + i; long a = labs((long)x[i]);
+        for (int p = h->np - 1; p >= 0; p--) {
+            hole_t *q = &h->pend[p];
+            if (a > q->after) q->after = a;
+            if (idx >= q->end + HOLE_CTX) { if (q->after > HOLE_AUD) hole_emit(id, h, q); h->pend[p] = h->pend[--h->np]; }
+        }
+        if (x[i] == 0) { if (!h->run) h->runAt = idx; h->run++; continue; }
+        if (h->run >= HOLE_MIN && h->runAt > HOLE_CTX && h->runAt - h->lastAud <= HOLE_CTX && h->np < 32) {
+            long before = 0; for (int k = 0; k < 512; k++) if (h->ring[k] > before) before = h->ring[k];
+            h->pend[h->np++] = (hole_t){ h->runAt, h->run, idx, before, 0 };
+        }
+        h->run = 0;
+        if (a > HOLE_AUD) h->lastAud = idx;
+        h->ring[h->ri] = a; h->ri = (h->ri + 1) & 511;
+    }
+}
+
+// Master envelope and two loud spots close together (so a backup skip rarely falls between them); its dropouts too.
 static void master_env(trk_t *t) {
     t->nfine = (long)(t->w.frames / BLOCK);
     t->fine = malloc(sizeof(float) * (t->nfine + 1));
     int32_t *x = malloc(sizeof(int32_t) * BLOCK * 100); long first;
+    hscan_t *hs = calloc(1, sizeof *hs); hs->lastAud = -((int64_t)1 << 40);
     for (long k = 0; k < t->nfine; k += 100) {
         long n = t->nfine - k < 100 ? t->nfine - k : 100;
         wav_read(&t->w, (int64_t)k * BLOCK, n * BLOCK, t->ch, x, &first);
+        hole_scan(t->id, hs, x, n * BLOCK, (int64_t)k * BLOCK);
         for (long j = 0; j < n; j++) {
             double s = 0; for (int i = 0; i < BLOCK; i++) { double v = x[j * BLOCK + i]; s += v * v; }
             t->fine[k + j] = (float)(10 * log10(s / BLOCK + 1.0));
         }
     }
+    {   // the last partial block: dropouts only
+        int64_t at = (int64_t)t->nfine * BLOCK; long n = (long)(t->w.frames - at);
+        if (n > 0) { wav_read(&t->w, at, n, t->ch, x, &first); hole_scan(t->id, hs, x, n, at); }
+    }
+    free(hs); fflush(stdout);
     free(x);
     long best = -1; float be = SIG_DB;
     for (long k = 0; k < t->nfine; k++) if (t->fine[k] > be) { be = t->fine[k]; best = k; }
@@ -879,9 +929,9 @@ static int cmd_repair(void) {
             if (wav_read(&bw, at + segOff[s], 1, bch, &v, &f) != 1) FAIL(1, "the backup ends before this point");
             bv[i] = v; replaced++;
         }
-        // nothing to gain if the backup is silent too
-        long bsig = 0, msig = 0; for (long i = 0; i < n; i++) if (want[i]) { if (labs(bv[i]) > SIGNAL) bsig++; if (labs(mv[i]) > SIGNAL) msig++; }
-        if (replaced && bsig == 0 && msig == 0) FAIL(1, "the backup is silent there too");
+        // nothing to gain if the backup holds the same digital silence (quiet audio, at any level, is still audio)
+        long bsig = 0; for (long i = 0; i < n; i++) if (want[i] && bv[i] != 0) bsig++;
+        if (replaced && bsig == 0) FAIL(1, "the backup has the same gap (digital silence there too)");
         for (long i = 0; i < n; i++) {
             if (want[i]) wav_encode(fmt, bv[i], outb + (size_t)i * fmt->bytesPer);
             else memcpy(outb + (size_t)i * fmt->bytesPer, raw + (size_t)i * fmt->bytesPer, fmt->bytesPer);
@@ -919,6 +969,180 @@ static int cmd_repair(void) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------------------------- fill
+#define FCTX 1024                 // audio either side that places a hole in a backup
+#define EST_MAX 480               // the longest hole estimated (10 ms); longer ones need the real audio
+#define AR_N 2048
+
+/// Levinson-Durbin: prediction-error filter c[0..p] (c[0] = 1, e[n] = Σ c[k] x[n-k]) from autocorrelation r[0..p].
+static void levinson(const double *r, int p, double *c) {
+    double *t = malloc(sizeof(double) * (p + 1)), e = r[0];
+    for (int k = 0; k <= p; k++) c[k] = 0;
+    c[0] = 1;
+    for (int m = 1; m <= p && e > 0; m++) {
+        double acc = r[m]; for (int k = 1; k < m; k++) acc += c[k] * r[m - k];
+        double kk = -acc / e;
+        for (int k = 1; k < m; k++) t[k] = c[k] + kk * c[m - k];
+        for (int k = 1; k < m; k++) c[k] = t[k];
+        c[m] = kk; e *= 1 - kk * kk;
+    }
+    free(t);
+}
+/// Cholesky solve of G x = b (G symmetric positive definite, n×n, overwritten). 0 = solved.
+static int chol_solve(double *G, double *b, int n) {
+    for (int j = 0; j < n; j++) {
+        double d = G[j * n + j]; for (int k = 0; k < j; k++) d -= G[j * n + k] * G[j * n + k];
+        if (d <= 0) return -1;
+        d = sqrt(d); G[j * n + j] = d;
+        for (int i = j + 1; i < n; i++) { double v = G[i * n + j]; for (int k = 0; k < j; k++) v -= G[i * n + k] * G[j * n + k]; G[i * n + j] = v / d; }
+    }
+    for (int i = 0; i < n; i++) { double v = b[i]; for (int k = 0; k < i; k++) v -= G[i * n + k] * b[k]; b[i] = v / G[i * n + i]; }
+    for (int i = n - 1; i >= 0; i--) { double v = b[i]; for (int k = i + 1; k < n; k++) v -= G[k * n + i] * b[k]; b[i] = v / G[i * n + i]; }
+    return 0;
+}
+/// Janssen's interpolation of a gap: x holds nl known samples, len unknown, nr known. Repeatedly fit an AR model to
+/// the whole stretch (the gap as estimated so far) and choose the gap samples that minimise its prediction error.
+static void ar_fill(const double *L, long nl, const double *R, long nr, long len, double *out) {
+    int p = (int)(3 * len); if (p > 256) p = 256; if (p < 16) p = 16;
+    long M = nl + len + nr;
+    double *x = malloc(sizeof(double) * M), *r = malloc(sizeof(double) * (p + 1)), *c = malloc(sizeof(double) * (p + 1));
+    double *e0 = malloc(sizeof(double) * M), *G = malloc(sizeof(double) * len * len), *rb = malloc(sizeof(double) * (p + 1)), *rhs = malloc(sizeof(double) * len);
+    for (long i = 0; i < nl; i++) x[i] = L[i];
+    for (long i = 0; i < len; i++) x[nl + i] = 0;
+    for (long i = 0; i < nr; i++) x[nl + len + i] = R[i];
+    for (int it = 0; it < 8; it++) {
+        for (int k = 0; k <= p; k++) { double v = 0; for (long i = k; i < M; i++) v += x[i] * x[i - k]; r[k] = v; }
+        r[0] = r[0] * (1 + 1e-7) + 1e-9;
+        levinson(r, p, c);
+        for (int d = 0; d <= p; d++) { double v = 0; for (int k = 0; k + d <= p; k++) v += c[k] * c[k + d]; rb[d] = v; }
+        // e0: the prediction error with the gap at zero, n from p on
+        for (long i = 0; i < len; i++) x[nl + i] = 0;
+        for (long n = p; n < M; n++) { double v = 0; for (int k = 0; k <= p; k++) v += c[k] * x[n - k]; e0[n] = v; }
+        for (long i = 0; i < len; i++) {
+            for (long j = 0; j < len; j++) { long d = labs(i - j); G[i * len + j] = d <= p ? rb[d] : 0; }
+            double v = 0; long u = nl + i;
+            for (int k = 0; k <= p; k++) if (u + k < M && u + k >= p) v += c[k] * e0[u + k];
+            rhs[i] = -v;
+        }
+        if (chol_solve(G, rhs, (int)len)) break;
+        for (long i = 0; i < len; i++) x[nl + i] = rhs[i];
+    }
+    for (long i = 0; i < len; i++) out[i] = x[nl + i];
+    free(x); free(r); free(c); free(e0); free(G); free(rb); free(rhs);
+}
+
+static int cmd_fill(void) {
+    char line[4400], mPath[2048] = "", out[2048] = "";
+    int mch = 0, est = 1; int64_t cs = 0, ce = 0; uint64_t tref = 0;
+    static int64_t hs[MAXSEG][2]; int nh = 0;
+    typedef struct { int ch; int64_t off; long radius; char path[2048]; } cand_t;
+    static cand_t C[MAXB]; int nc = 0;
+    while (fgets(line, sizeof line, stdin)) {
+        line[strcspn(line, "\n")] = 0;
+        int used = 0; long long a, b; int c; long rr;
+        if (sscanf(line, "master %d %n", &mch, &used) == 1 && used) snprintf(mPath, sizeof mPath, "%s", line + used);
+        else if (sscanf(line, "hole %lld %lld", &a, &b) == 2 && nh < MAXSEG) { hs[nh][0] = a; hs[nh++][1] = a + b; }
+        else if (sscanf(line, "cand %d %lld %ld %n", &c, &a, &rr, &used) == 3 && used && nc < MAXB) {
+            C[nc].ch = c; C[nc].off = a; C[nc].radius = rr; snprintf(C[nc].path, sizeof C[nc].path, "%s", line + used); nc++;
+        }
+        else if (sscanf(line, "clip %lld %lld", &a, &b) == 2) { cs = a; ce = b; }
+        else if (sscanf(line, "tref %lld", &a) == 1) tref = (uint64_t)a;
+        else if (sscanf(line, "est %d", &c) == 1) est = c;
+        else if (!strncmp(line, "out ", 4)) snprintf(out, sizeof out, "%s", line + 4);
+    }
+    wav_t m; char err[128];
+    if (wav_open(&m, mPath, err, sizeof err)) FAIL(0, "can't read the master file");
+    if (cs < 0) cs = 0; if (ce > m.frames) ce = m.frames;
+    if (ce <= cs || !out[0] || !nh) FAIL(0, "nothing to write");
+    long n = (long)(ce - cs), first;
+    int32_t *mv = malloc(sizeof(int32_t) * n), *ov = malloc(sizeof(int32_t) * n); unsigned char *raw = malloc((size_t)n * 8), *outb = malloc((size_t)n * 8);
+    char *want = calloc(n, 1);
+    if (wav_read(&m, cs, n, mch, mv, &first) != n || wav_read_raw(&m, cs, n, mch, raw) != n) FAIL(0, "can't read the master file");
+    memcpy(ov, mv, sizeof(int32_t) * n);
+    static wav_t bw[MAXB]; static int bopenState[MAXB];          // 0 not tried, 1 open, -1 failed
+    int nBackup = 0, nEst = 0, nNone = 0;
+    for (int h = 0; h < nh; h++) {
+        int64_t s = hs[h][0], e = hs[h][1]; long len = (long)(e - s);
+        if (s < cs || e > ce || len <= 0) FAIL(0, "a hole lies outside the clip");
+        // the master's audio either side
+        int32_t *L = malloc(sizeof(int32_t) * AR_N), *R = malloc(sizeof(int32_t) * AR_N);
+        wav_read(&m, s - AR_N, AR_N, mch, L, &first); wav_read(&m, e, AR_N, mch, R, &first);
+        const int32_t *Lc = L + AR_N - FCTX, *Rc = R;              // the last/first FCTX samples
+        const char *src = "none", *why = ""; int bestC = -1; int64_t bestOff = 0; int same = 0;
+        int32_t *got = malloc(sizeof(int32_t) * len);
+        for (int k = 0; k < nc && bestC < 0; k++) {
+            if (!bopenState[k]) bopenState[k] = wav_open(&bw[k], C[k].path, err, sizeof err) ? -1 : 1;
+            if (bopenState[k] < 0 || C[k].ch >= bw[k].ch || bw[k].rate != m.rate) continue;
+            long ft = tol_for(&m, &bw[k]) / 16; if (ft < 4) ft = 4;            // the copies differ by an LSB or so
+            long inf = 0; for (int i = 0; i < FCTX; i++) { if (labs(Lc[i]) > 2 * ft) inf++; if (labs(Rc[i]) > 2 * ft) inf++; }
+            if (inf < 64) { why = "too little audio around it to find it in the backup"; continue; }
+            long W = C[k].radius, span = len + 2 * W + 2 * FCTX;
+            int32_t *y = malloc(sizeof(int32_t) * span); long f2;
+            long g = wav_read(&bw[k], s - FCTX + C[k].off - W, span, C[k].ch, y, &f2);
+            if (g <= 0) { free(y); continue; }
+            int here = 0;
+            for (long dl = 0; dl <= W && bestC < 0 && !here; dl++) for (int sg = 0; sg < (dl ? 2 : 1) && bestC < 0 && !here; sg++) {
+                long d = sg ? -dl : dl, base = W + d;                 // y[base] ↔ master s - FCTX
+                if (base < f2 || base + len + 2 * FCTX > f2 + g) continue;
+                int ok = 1;
+                for (int i = 0; i < FCTX && ok; i++) if (labs((long)Lc[i] - y[base + i]) > ft) ok = 0;
+                for (int i = 0; i < FCTX && ok; i++) if (labs((long)Rc[i] - y[base + FCTX + len + i]) > ft) ok = 0;
+                if (!ok) continue;
+                long nz = 0; for (long i = 0; i < len; i++) { got[i] = y[base + FCTX + i]; if (got[i] != 0) nz++; }
+                if (!nz) { same = here = 1; break; }                 // found, but the backup has the same hole
+                bestC = k; bestOff = C[k].off + d;
+            }
+            free(y);
+        }
+        if (bestC >= 0) {
+            for (long i = 0; i < len; i++) { ov[s - cs + i] = got[i]; want[s - cs + i] = 1; }
+            src = "backup"; why = "sample-exact from the backup"; nBackup++;
+        } else if (est && len <= EST_MAX) {
+            double *dl = malloc(sizeof(double) * AR_N), *dr = malloc(sizeof(double) * AR_N), *o = malloc(sizeof(double) * len);
+            for (int i = 0; i < AR_N; i++) { dl[i] = L[i]; dr[i] = R[i]; }
+            ar_fill(dl, AR_N, dr, AR_N, len, o);
+            for (long i = 0; i < len; i++) {
+                double v = round(o[i]); if (v > 8388607) v = 8388607; if (v < -8388608) v = -8388608;
+                ov[s - cs + i] = (int32_t)v; want[s - cs + i] = 1;
+            }
+            free(dl); free(dr); free(o);
+            src = "estimate"; why = same ? "the backup has the same hole: estimated from the audio either side" : "not found sample-exact in the backup: estimated from the audio either side";
+            nEst++;
+        } else {
+            nNone++;
+            why = same ? "the backup has the same hole" : len > EST_MAX ? "not in the backup, and too long to estimate" : (*why ? why : "not found sample-exact in the backup");
+        }
+        printf("{\"hole\":{\"start\":%lld,\"len\":%ld,\"source\":\"%s\",\"why\":", (long long)s, len, src); jstr(why);
+        if (bestC >= 0) printf(",\"cand\":%d,\"ch\":%d,\"off\":%lld", bestC, C[bestC].ch, (long long)bestOff);
+        if (same) printf(",\"same\":true");
+        printf("}}\n"); fflush(stdout);
+        free(L); free(R); free(got);
+    }
+    if (!nBackup && !nEst) FAIL(1, nh == 1 ? "the hole can't be filled" : "none of the holes can be filled");
+    printf("{\"p\":0.25}\n"); fflush(stdout);
+    for (long i = 0; i < n; i++) {
+        if (want[i]) wav_encode(&m, ov[i], outb + (size_t)i * m.bytesPer);
+        else memcpy(outb + (size_t)i * m.bytesPer, raw + (size_t)i * m.bytesPer, m.bytesPer);
+    }
+    char tmp[2100]; snprintf(tmp, sizeof tmp, "%s.part", out);
+    wav_writer_t o;
+    const char *desc = nEst ? "Reconciler: dropout filled (estimated where no backup has it)" : "Reconciler: dropout filled from the backup";
+    if (wav_writer_open(&o, tmp, &m, tref, desc)) FAIL(0, "can't write the clip");
+    for (long i = 0; i < n; i += 48000) {
+        long k = n - i < 48000 ? n - i : 48000;
+        if (wav_writer_put(&o, outb + (size_t)i * m.bytesPer, k)) { wav_writer_close(&o); remove(tmp); FAIL(0, "the disk refused the write (full?)"); }
+    }
+    if (wav_writer_close(&o) || rename(tmp, out)) { remove(tmp); FAIL(0, "can't finish the clip file"); }
+    // what is on disk: the fills exactly as computed, the master bit for bit everywhere else
+    wav_t c;
+    if (wav_open(&c, out, err, sizeof err) || c.frames != n) { remove(out); FAIL(0, "the written clip doesn't read back"); }
+    int32_t *cv = malloc(sizeof(int32_t) * n); wav_read(&c, 0, n, 0, cv, &first); wav_close(&c);
+    long bad = 0; for (long i = 0; i < n; i++) if (cv[i] != (want[i] ? ov[i] : mv[i])) bad++;
+    if (bad) { remove(out); char msg[96]; snprintf(msg, sizeof msg, "the written clip differs in %ld samples", bad); FAIL(0, msg); }
+    printf("{\"p\":1}\n{\"ok\":true,\"frames\":%ld,\"backup\":%d,\"estimate\":%d,\"none\":%d}\n", n, nBackup, nEst, nNone);
+    return 0;
+}
+
 // ---- drive speed (F_NOCACHE: the disk, not the page cache)
 static double now_s(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec + tv.tv_usec / 1e6; }
 static int cmd_rspeed(const char *file, long mb) {
@@ -951,8 +1175,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "quick")) return cmd_quick();
     if (argc == 2 && !strcmp(argv[1], "take")) return cmd_take();
     if (argc == 2 && !strcmp(argv[1], "repair")) return cmd_repair();
+    if (argc == 2 && !strcmp(argv[1], "fill")) return cmd_fill();
     if (argc == 4 && !strcmp(argv[1], "rspeed")) return cmd_rspeed(argv[2], atol(argv[3]));
     if (argc == 4 && !strcmp(argv[1], "wspeed")) return cmd_wspeed(argv[2], atol(argv[3]));
-    fprintf(stderr, "usage: reconcile-engine probe <file>... | envelope <file> <out> [copy] | take < job | quick < job | repair < job\n");
+    fprintf(stderr, "usage: reconcile-engine probe <file>... | envelope <file> <out> [copy] | take < job | quick < job | repair < job | fill < job\n");
     return 2;
 }

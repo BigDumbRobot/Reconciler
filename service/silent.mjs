@@ -102,7 +102,7 @@ end run`;
 /** Sets Link Track and Edit Selection; returns what it was ('on' | 'off'), or null where it can't be read (tests). */
 export function linkTrackEdit(pid, want) {
   if (process.env.RECONCILE_CLEAR_CMD) return Promise.resolve(null);
-  return new Promise((resolve) => execFile('/usr/bin/osascript', ['-e', LINK_SCRIPT, String(pid), want], { timeout: 10000 }, (e, out) => resolve(e ? null : String(out).trim())));
+  return new Promise((resolve) => execFile('/usr/bin/osascript', ['-e', LINK_SCRIPT, String(pid), want], { timeout: 60000 }, (e, out) => resolve(e ? null : String(out).trim())));
 }
 
 async function tracksOf(ptsl) {

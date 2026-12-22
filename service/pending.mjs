@@ -35,15 +35,22 @@ export function record(sessionDir, clips) {
   write(sessionDir, m);
 }
 
+/** Every clip Reconciler wrote into this session (imported or not): [{ name, base, tref, frames }]. */
+export function written(sessionDir) {
+  const m = read(sessionDir);
+  return Object.entries(m.files).map(([name, e]) => ({ name, base: name.replace(/_[RE]\d+\.wav$/i, ''), tref: e.tref, frames: e.frames }))
+    .filter((c) => fs.existsSync(path.join(sessionDir, DIR, c.name)));
+}
+
 export function markImported(sessionDir, groups) {
   const m = read(sessionDir), at = new Date().toISOString();
   for (const g of groups) for (const f of g.files) { const e = m.files[path.basename(f)]; if (e) e.imported = at; }
   write(sessionDir, m);
 }
 
-// "<track>_<NN>[ L|R]_R<k>.wav": the track name and side, for clips the record doesn't know (written elsewhere)
+// "<track>_<NN>[ L|R]_R<k>.wav" (E: holds an estimate): the track name and side, for clips the record doesn't know (written elsewhere)
 function fromName(name) {
-  const base = name.replace(/_R\d+\.wav$/i, '');
+  const base = name.replace(/_[RE]\d+\.wav$/i, '');
   const m = /^(.*)_(\d+)(?: ([LR]))?$/.exec(base);
   return m ? { track: m[1], side: m[3] ?? '' } : { track: base, side: '' };
 }
@@ -71,8 +78,12 @@ export async function pendingGroups(sessionDir) {
   return [...groups.values()].map((g) => ({
     track: g.track, tref: g.tref, frames: g.frames,
     files: g.items.sort((a, b) => a.side.localeCompare(b.side)).map((x) => x.path),
-    note: `Reconcile: ${[...new Set(g.items.flatMap((x) => x.kinds))].map((k) => k.replace('master_', '')).join(', ') || 'stereo partner'} repaired from the backup`,
+    note: noteOf(new Set(g.items.flatMap((x) => x.kinds))),
   })).sort((a, b) => a.tref - b.tref || a.track.localeCompare(b.track));
+}
+function noteOf(kinds) {
+  const what = [...kinds].filter((k) => k !== 'estimated').map((k) => k.replace('master_', '')).join(', ') || 'stereo partner';
+  return kinds.has('estimated') ? `Reconciler: ${what} filled (estimated where no backup has it)` : `Reconciler: ${what} repaired from the backup`;
 }
 function add(groups, key, item) {
   if (!groups.has(key)) groups.set(key, { track: item.track, tref: item.tref, frames: item.frames, items: [] });

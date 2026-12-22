@@ -171,15 +171,17 @@ try {
   s = await until((x) => x.scan?.stage === 'done' || x.scan?.stage === 'error', 'verification');
   check(s.scan.stage === 'done', `verification complete (${s.scan.error || ''})`);
   const L = Object.fromEntries(s.scan.lines.map((l) => [l.name, l]));
-  check(s.scan.takes === 2 && s.scan.lines.length === 11, `2 takes, 11 recordings (${s.scan.takes}, ${s.scan.lines.length})`);
-  check(L.KICK_01.verify.state === 'errors' && /Silent for 32 samples at 0:03\.000/.test(L.KICK_01.master.items.join()), `KICK_01: the 32-sample hole, red (${L.KICK_01.master.items})`);
+  check(s.scan.takes === 2 && s.scan.lines.length === 13, `2 takes, 13 recordings (${s.scan.takes}, ${s.scan.lines.length})`);
+  check(L.KICK_01.verify.state === 'errors' && /^Dropout: 32 samples of digital silence inside the audio at 0:03\.000/.test(L.KICK_01.master.items.join()), `KICK_01: the 32-sample hole, red (${L.KICK_01.master.items})`);
+  check(L.ROOM_01.verify.state === 'errors' && /Dropout: 32 samples .* at 0:05\.000/.test(L.ROOM_01.master.items.join()), `ROOM_01 (quiet, -85 dBFS): its hole found and red, not "silent" (${L.ROOM_01.verify.state}: ${L.ROOM_01.master.items})`);
+  check(L.BV_02.verify.state === 'errors' && /Dropout: 60 samples .* at 0:03\.000/.test(L.BV_02.master.items.join()), `BV_02: a hole the backup shares is still red (${L.BV_02.verify.state}: ${L.BV_02.master.items})`);
   check(L['OH_01 L'].verify.state === 'errors' && L['OH_01 R'].verify.state === 'clean', 'OH_01 L red, OH_01 R clean');
   check(L.SNARE_02.verify.state === 'backupErrors' && /Backup silent for 42 ms at 0:02\.000/.test(L.SNARE_02.backup.items.join()), `SNARE_02: backup dropout, orange (${L.SNARE_02.backup.items})`);
   check(L.VOX_02.verify.state === 'differs' && /Missing 200 ms/.test(L.VOX_02.master.items.join()), `VOX_02: master dropped 0.2 s: reported grey, not repaired (${L.VOX_02.master.items})`);
   check(L.SPARE_01.verify.state === 'silent', 'SPARE_01: silent');
   for (const n of ['KICK_02', 'SNARE_01', 'VOX_01', 'OH_02 L', 'OH_02 R']) check(L[n].verify.state === 'clean', `${n}: clean`);
   check(L.KICK_02.pair.backup === 'card.wav' && L.VOX_01.pair.backup === 'vox.wav', 'paired by content across two backup files');
-  check(s.scan.summary.errors === 2 && s.scan.summary.differs === 1 && s.scan.summary.backupErrors === 1, `summary (${JSON.stringify(s.scan.summary)})`);
+  check(s.scan.summary.errors === 4 && s.scan.summary.differs === 1 && s.scan.summary.backupErrors === 1, `summary (${JSON.stringify(s.scan.summary)})`);
 
   // the backup was copied byte for byte to the chosen drive, and the checks read the copy
   const copies = fs.readdirSync(copyTo).filter((f) => f.endsWith('.wav'));
@@ -215,28 +217,42 @@ try {
   check(s.scan.silent.length === 0 && s.scan.lines.find((l) => l.name === 'SPARE_01').verify.state === 'deleted', 'its line says it was moved to the Trash');
 
   // reconcile everything, the backup too
-  check((await call('reconcile-all', { includeBackup: true })).queued === 3, 'Reconcile All queues 2 masters and 1 backup');
+  check((await call('reconcile-all', { includeBackup: true })).queued === 5, 'Reconcile All queues 4 masters and 1 backup');
   s = await until((x) => x.scan.reconcile.finished && !x.scan.reconcile.working, 'reconcile');
   const M = Object.fromEntries(s.scan.lines.map((l) => [l.name, l]));
   check(M.KICK_01.repair.state === 'done', `KICK_01 reconciled (${M.KICK_01.repair.reason})`);
   check(M['OH_01 L'].repair.state === 'done', 'OH_01 L reconciled');
   check(M.VOX_02.repair.state === 'none', `VOX_02: left alone (${M.VOX_02.repair.state})`);
+  check(M.ROOM_01.repair.state === 'done' && !/estimated/.test(M.ROOM_01.repair.reason), `ROOM_01 filled from the backup (${M.ROOM_01.repair.reason})`);
+  check(M.BV_02.repair.state === 'done' && /estimated .*same hole/.test(M.BV_02.repair.reason), `BV_02 estimated, and says why (${M.BV_02.repair.reason})`);
+  {
+    const pcm = (f) => { const b = fs.readFileSync(f), o = b.indexOf('data') + 8; return (i) => b.readIntLE(o + 3 * i, 3); };
+    const room = pcm(path.join(card, 'room.wav')), clip = pcm(path.join(session, 'Reconciled Audio', 'ROOM_01_R1.wav')), m = pcm(path.join(session, 'Audio Files', 'ROOM_01.wav'));
+    const cs = 0, at = 5 * R;                                        // the clip starts at the take's start (hole - 15 s < 0)
+    let same = true, rest = true;
+    for (let i = 0; i < 32; i++) if (clip(at - cs + i) !== room(facts.B1 + at + i)) same = false;
+    for (const i of [0, at - 1, at + 32, at + 5 * R]) if (clip(i - cs) !== m(i)) rest = false;
+    check(same && rest, 'ROOM_01_R1: the hole is the backup’s audio, sample for sample; the rest is the master');
+    const e = pcm(path.join(session, 'Reconciled Audio', 'BV_02_E1.wav'));
+    let nz = 0; for (let i = 0; i < 60; i++) if (e(3 * R + i) !== 0) nz++;
+    check(nz === 60, `BV_02_E1: the hole is filled (${nz} of 60 samples)`);
+  }
   check(M.SNARE_02.backupRepair.state === 'done', `SNARE_02: backup repaired (${M.SNARE_02.backupRepair.reason})`);
   const rec = fs.readdirSync(path.join(session, 'Reconciled Audio')).filter((f) => f.endsWith('.wav')).sort();
-  check(JSON.stringify(rec) === JSON.stringify(['KICK_01_R1.wav', 'OH_01 L_R1.wav', 'OH_01 R_R1.wav']), `Reconciled Audio: KICK, OH L and its partner OH R (${rec})`);
+  check(JSON.stringify(rec) === JSON.stringify(['BV_02_E1.wav', 'KICK_01_R1.wav', 'OH_01 L_R1.wav', 'OH_01 R_R1.wav', 'ROOM_01_R1.wav']), `Reconciled Audio: BV (estimated: E), KICK, OH L and its partner OH R, ROOM (${rec})`);
   check(fs.readdirSync(path.join(session, 'Repaired Backup')).length === 1, 'Repaired Backup: one clip');
   // the masters are untouched
   const master = fs.readFileSync(path.join(session, 'Audio Files', 'KICK_01.wav'));
   check(master.readIntLE(master.indexOf('data') + 8 + 3 * R * 3, 3) === 0, 'the master file still has its hole (never written)');
-  s = await until((x) => x.pending?.clips === 3, 'the import list');
-  check(s.pending.clips === 3 && s.pending.tracks === 2, `3 clips (2 tracks) waiting for import (${JSON.stringify(s.pending)})`);
+  s = await until((x) => x.pending?.clips === 5, 'the import list');
+  check(s.pending.clips === 5 && s.pending.tracks === 4, `5 clips (4 tracks) waiting for import (${JSON.stringify(s.pending)})`);
   const sp = JSON.parse(fs.readFileSync(path.join(home, 'savepoint.json'), 'utf8'));
-  check(sp.why === 'reconciled' && sp.scan.lines.length === 11, `save point after reconciling (${sp.why})`);
+  check(sp.why === 'reconciled' && sp.scan.lines.length === 13, `save point after reconciling (${sp.why})`);
   // a crash: the save point brings the scan back, and the clips are still waiting
   await stopSvc('SIGKILL'); await startSvc();
   s = await state();
   check(s.scan?.restored && s.scan.stage === 'done' && s.scan.lines.find((l) => l.name === 'KICK_01').repair.state === 'done', 'after a crash the scan is back from the save point');
-  s = await until((x) => x.pending?.clips === 3, 'the import list after the crash');
+  s = await until((x) => x.pending?.clips === 5, 'the import list after the crash');
   check(true, 'clips still waiting for import after the crash');
 
   if (pt) {
@@ -257,7 +273,7 @@ try {
     check(byTrack.OH.width === 2 && byTrack.OH.dest === 'OH' && byTrack.OH.how === 'same name', `preview: OH (stereo) → OH (${byTrack.OH.dest}, ${byTrack.OH.how})`);
     // match import, with the user sending KICK to a new track instead
     r = await call('import', { mode: 'match', chosen: { [byTrack.KICK.key]: 'new' } });
-    check(r.state === 'done' && r.placed === 2 && r.created.join() === 'KICK Reconciled', `matched import: 2 places, one new track (${JSON.stringify(r)})`);
+    check(r.state === 'done' && r.placed === 4 && r.created.join() === 'KICK Reconciled,ROOM Reconciled,BV Reconciled', `matched import: 4 places; KICK new by choice, ROOM and BV new (no such tracks) (${JSON.stringify(r)})`);
     const oh = ptState.spots.find((x) => x.track === 'OH');
     check(oh && oh.clips.map((c) => path.basename(c.file)).join() === 'OH_01 L_R1.wav,OH_01 R_R1.wav', 'OH (stereo) gets L then R together');
     const kick = ptState.spots.find((x) => x.track === 'KICK Reconciled');
@@ -265,7 +281,7 @@ try {
     check(kick && kick.at === facts.T1 + kickStart, `KICK on its new track at the take's session position + clip start (${kick?.at})`);
     check(oh && oh.at === facts.T1 + 0, `OH clip spotted at sample ${oh?.at}`);
     check(ptState.imports.join() === 'MD_ClipList' && ptState.deleted.length === 0, 'imported to the clip list: no scratch tracks made or deleted');
-    check(ptState.markers.length === 2 && ptState.markers.every((m) => m.number >= 2 && m.number < 32000 && m.location === 'MLC_Track'), `a marker on each track, numbered above the user's (${ptState.markers.map((m) => m.number)})`);
+    check(ptState.markers.length === 4 && ptState.markers.every((m) => m.number >= 2 && m.number < 32000 && m.location === 'MLC_Track'), `a marker on each track, numbered above the user's (${ptState.markers.map((m) => m.number)})`);
     s = await until((x) => x.pending?.clips === 0, 'the import list emptied');
     check(s.pending.clips === 0, 'nothing left to import');
     const man = JSON.parse(fs.readFileSync(path.join(session, 'Reconciled Audio', '.reconcile.json'), 'utf8'));
@@ -275,12 +291,22 @@ try {
     // new tracks: reconcile another and import onto new tracks
     check((await call('import', { mode: 'new' })).status === 409, 'importing again with nothing new is refused');
 
-    // a second run, imported on new tracks: earlier clips and track names are never overwritten
+    // a second run: what is already repaired isn't repaired again; a clip the user deleted is written again
+    const RA = path.join(session, 'Reconciled Audio');
     await call('start', { master: session, backup: card });
-    await until((x) => x.scan?.stage === 'done', 'second verification');
+    s = await until((x) => x.scan?.stage === 'done', 'second verification');
+    let S2 = Object.fromEntries(s.scan.lines.map((l) => [l.name, l]));
+    check(['KICK_01', 'OH_01 L', 'ROOM_01', 'BV_02'].every((k) => S2[k].verify.state === 'repaired' && !S2[k].canReconcile) && /repaired: KICK_01_R1\.wav/.test(S2.KICK_01.master.items.join()),
+      `second run: every repaired dropout shows as repaired, nothing offered twice (${['KICK_01', 'OH_01 L', 'ROOM_01', 'BV_02'].map((k) => S2[k].verify.state)}; ${S2.KICK_01.master.items})`);
+    check((await call('reconcile-all', { includeBackup: false })).queued === 0, 'second run: nothing to reconcile');
+    for (const f of ['KICK_01_R1.wav', 'OH_01 L_R1.wav', 'OH_01 R_R1.wav']) fs.rmSync(path.join(RA, f));
+    await call('start', { master: session, backup: card });
+    s = await until((x) => x.scan?.stage === 'done', 'third verification');
+    S2 = Object.fromEntries(s.scan.lines.map((l) => [l.name, l]));
+    check(S2.KICK_01.verify.state === 'errors' && S2.ROOM_01.verify.state === 'repaired', `after the user deleted KICK's and OH's clips they are red again; ROOM stays repaired (${S2.KICK_01.verify.state}, ${S2.ROOM_01.verify.state})`);
     await call('reconcile-all', { includeBackup: false });
     await until((x) => x.scan.reconcile.finished && !x.scan.reconcile.working, 'second reconcile');
-    check(fs.existsSync(path.join(session, 'Reconciled Audio', 'KICK_01_R2.wav')), 'second run writes KICK_01_R2 next to R1');
+    check(fs.existsSync(path.join(RA, 'KICK_01_R1.wav')) && !fs.existsSync(path.join(RA, 'ROOM_01_R2.wav')), 'KICK_01_R1 written again; ROOM not repaired twice');
     const n = ptState.spots.length;
     s = await until((x) => x.pending?.clips === 3, 'the second run’s clips waiting');
     r = await call('import', { mode: 'new' });

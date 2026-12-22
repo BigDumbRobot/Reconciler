@@ -63,6 +63,7 @@ function lineHtml(l) {
     case 'waiting': icon = DASH; what = '<span class="fine">Waiting</span>'; cls = 'quiet'; break;
     case 'running': icon = '<div class="spin"></div>'; what = `<span class="fine">Verifying ${pct(v.p)}</span>${bar(v.p)}`; break;
     case 'clean': icon = CHECK; what = '<span class="ok">Matches the backup sample for sample</span>'; break;
+    case 'repaired': icon = CHECK; what = `<span class="ok">Repaired earlier: the clips are in Reconciled Audio</span>${list(l.master, 'fine')}`; break;
     case 'notfound': icon = DASH; what = '<span class="fine">Not found in the backup: nothing to compare it with</span>'; cls = 'quiet'; break;
     case 'silent': icon = DASH; what = '<span class="fine">Silent: nothing to compare</span>'; cls = 'quiet'; break;
     case 'approx': icon = DASH; what = '<span class="fine">Found in the backup, but not sample-identical (level or processing differs), so it can’t be verified</span>'; cls = 'quiet'; break;
@@ -140,7 +141,7 @@ function ask({ title, body, buttons, wide = false, onOpen }) {
 }
 
 function summaryHtml(s) {
-  const rows = [['clean', 'match the backup', 'ok'], ['errors', 'have master errors (silence or stuck samples) to repair', 'problem'], ['differs', 'differ from the backup in places (can’t tell which is right: reported, not repaired)', 'fine'], ['backupErrors', 'are clean, but the backup has errors', 'warning'],
+  const rows = [['clean', 'match the backup', 'ok'], ['repaired', 'were repaired earlier (clips in Reconciled Audio)', 'ok'], ['errors', 'have master errors (dropouts, silence or stuck samples) to repair', 'problem'], ['differs', 'differ from the backup in places (can’t tell which is right: reported, not repaired)', 'fine'], ['backupErrors', 'are clean, but the backup has errors', 'warning'],
     ['notfound', 'weren’t found in the backup', 'fine'], ['silent', 'are silent', 'fine'], ['approx', 'aren’t sample-identical in the backup', 'fine'], ['failed', 'couldn’t be checked', 'problem']];
   return `<div class="summary">${rows.filter(([k]) => s[k]).map(([k, t, c]) => `<b class="${c}">${s[k]}</b><span>${t}</span>`).join('')}</div>`;
 }
@@ -175,7 +176,7 @@ async function maybeAsk() {
     const s = sc.summary, fixable = sc.lines.filter((l) => l.canReconcile).length, backupFix = sc.lines.filter((l) => l.canRepairBackup).length;
     let pick = fixable ? 'master' : 'both';
     const opts = [
-      ...(fixable ? [['master', 'Master only', `Fix the ${fixable} master recording${fixable === 1 ? '' : 's'} with errors from the backup. The backup is left as it is.`]] : []),
+      ...(fixable ? [['master', 'Master only', `Fix the ${fixable} master recording${fixable === 1 ? '' : 's'} with errors: from the backup wherever it has the audio, sample-exact. A dropout no backup has (up to 10 ms) is estimated from the audio either side. The backup is left as it is.`]] : []),
       ...(backupFix ? [['both', 'Repair both', `Fix the masters from the backup, and rebuild the backup’s own faulty stretches (${backupFix} recording${backupFix === 1 ? '' : 's'}) from the masters, in the session’s Repaired Backup folder.`]] : []),
     ];
     const body = `<p>${s.total} recording${s.total === 1 ? '' : 's'} checked in ${sc.takes} take${sc.takes === 1 ? '' : 's'}.</p>${summaryHtml(s)}
