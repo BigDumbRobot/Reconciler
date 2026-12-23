@@ -21,12 +21,21 @@ function volumeName(p) { const m = /^\/Volumes\/([^/]+)/.exec(p); return m ? m[1
 
 export const HANDLE_S = 15;                        // seconds of untouched master audio either side of a repair
 export const PAIR_THRESHOLD = 0.3;                 // below this share of tracks found: "is this the right backup?"
-const MASTER_KINDS = new Set(['master_silence', 'master_held', 'master_differs', 'master_skip']);
+const MASTER_KINDS = new Set(['master_silence', 'master_held', 'master_differs', 'master_skip', 'master_concealed']);
 // Repaired from the backup only where the master is plainly wrong: digital silence or a stuck value (8 samples or
-// more). Where the two simply differ, either side could be the wrong one (a card glitch looks the same), so that is
+// more), or a concealment: a few samples the master's recorder (or the network before it) lost and drew a straight
+// line across, while the backup has the real waveform (the engine's four tests, engine.c "concealment"). Where the
+// two simply differ otherwise, either side could be the wrong one (a card glitch looks the same), so that is
 // reported and never written over the master.
-const FIXABLE = new Set(['master_silence', 'master_held']);
+const FIXABLE = new Set(['master_silence', 'master_held', 'master_concealed']);
 const MIN_FIX = 8;
+// silence or a stuck value shorter than MIN_FIX is too short to prove anything; a concealment is proven by its shape
+const tooShort = (e) => e.kind !== 'master_concealed' && e.len < MIN_FIX;
+/** The walk reports a concealment twice: as the concealment and as the plain difference over the same samples. */
+function dropShadowed(events) {
+  const c = events.filter((e) => e.kind === 'master_concealed');
+  return c.length ? events.filter((e) => e.kind !== 'master_differs' || !c.some((x) => x.start <= e.start && e.start + e.len <= x.start + x.len)) : events;
+}
 /** A checked line's verdict from its events: red only for what Reconcile can repair. A master "skip" (audio the backup
  *  has and the master lacks) is grey too: on a card that lags one channel for a while it is the card's fault. */
 function classify(l) {
@@ -36,7 +45,7 @@ function classify(l) {
   // a dropout in the master is an error on its own: no backup needed to see it, none needed to fill it
   if (holes.some((h) => !h.covered)) return 'errors';
   // other repairs only on a sample-exact lock: a near-silent track placed by another take's position proves nothing
-  if (l.pair?.state === 'exact' && evs.some((e) => FIXABLE.has(e.kind) && e.len >= MIN_FIX && !e.covered)) return 'errors';
+  if (l.pair?.state === 'exact' && evs.some((e) => FIXABLE.has(e.kind) && !tooShort(e) && !e.covered)) return 'errors';
   if (evs.some((e) => !e.covered && (e.kind === 'master_differs' || e.kind === 'master_skip' || FIXABLE.has(e.kind)))) return 'differs';
   if (holes.length || evs.some((e) => e.covered)) return 'repaired';
   if (evs.some((e) => BACKUP_KINDS.has(e.kind))) return 'backupErrors';
@@ -76,6 +85,7 @@ export function describe(ev, rate) {
   switch (ev.kind) {
     case 'master_silence': return `Silent for ${len} at ${at}`;
     case 'master_held': return `Stuck on one value for ${len} at ${at}`;
+    case 'master_concealed': return `Patched over for ${len} at ${at}: the recording drew a straight line where samples were lost; the backup has the real audio`;
     case 'master_differs': return `Differs from the backup for ${len} at ${at} (can’t tell which is right: not repaired)`;
     case 'master_skip': return `Missing ${fmtLen(ev.amount, rate)} at ${at} that the backup has (often the backup lagging; not repaired)`;
     case 'backup_silence': return `Backup silent for ${len} at ${at}`;
@@ -372,9 +382,9 @@ export class Scan {
         }
         if (o.seg) { l.segs.push(o.seg); return; }
         if (o.ev) {
-          const e = o.ev; if (FIXABLE.has(e.kind) && e.len < MIN_FIX) e.kind = 'master_differs';
+          const e = o.ev; if (FIXABLE.has(e.kind) && tooShort(e)) e.kind = 'master_differs';
           if (FIXABLE.has(e.kind)) e.covered = this.#coveredBy(l, e.start, e.len);
-          l.events.push(e); return;
+          l.events = dropShadowed([...l.events, e]); return;
         }
         if (o.done) {
           done.add(o.t);
@@ -634,7 +644,8 @@ export class Scan {
     for (const l of s.lines) for (const r of [l.repair, l.backupRepair]) if (['queued', 'running'].includes(r.state)) { r.state = 'none'; r.p = 0; }
     s.reconcilePass = { ...s.reconcilePass, active: false };
     for (const l of s.lines) if (['errors', 'differs', 'backupErrors', 'clean', 'repaired'].includes(l.verify.state) || (l.holes ?? []).length) {
-      for (const e of l.events) if (FIXABLE.has(e.kind) && e.len < MIN_FIX) e.kind = 'master_differs';
+      for (const e of l.events) if (FIXABLE.has(e.kind) && tooShort(e)) e.kind = 'master_differs';
+      l.events = dropShadowed(l.events);
       l.verify = { ...l.verify, state: classify(l) };
     }
     if (s.summary) s.summary = s.summaryNow();

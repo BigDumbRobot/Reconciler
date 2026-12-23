@@ -29,7 +29,7 @@ A Mac app that compares **master** recordings (a Pro Tools session's Audio Files
 ## Done
 - **Engine:** `engine/` (build: `cc -O2 engine/engine.c engine/wav.c -lm -o engine/reconcile-engine`). Commands and formats are at the top of `engine.c`. Test: `python3 -I test/engine_test.py`, clean under ASan/UBSan.
 - **Pairing:** a hint, then the family (other tracks of the take), then an FFT envelope correlation, then a sample-exact match. It follows backup skips (re-syncs within ±15 s).
-- **Faults found:** master_silence, master_held, master_differs (red); backup_silence, backup_held, backup_missing, backup_skip (orange); master_skip (can't be patched in place).
+- **Faults found:** master_silence, master_held, master_concealed (red, repaired from the backup); master_differs (reported, not repaired: either side could be wrong); backup_silence, backup_held, backup_missing, backup_skip (orange); master_skip (can't be patched in place).
 
 ## Built (Dec 20, second session)
 - **`service/`**: `main.mjs` (HTTP, token, SSE, API), `scan.mjs` (index, envelope cache, 30 % preflight, takes in session order with hints, reconcile and backup repair), `import.mjs` (PTSL import: new tracks or matched), `web/` (the page and every pop-up).

@@ -216,10 +216,13 @@ typedef struct {
     int inMiss; int64_t missStart; int missSig; int64_t skipUntil; int64_t refindAfter;
     pend_t pend; int hasPend; long events;
     int64_t compared, mismatched;
+    // concealment: a short stretch the master's recorder filled in with a straight line (see conceal)
+    int cst; int64_t cnext, cstart; long cok, cbefore, cn, cend, cpk; int32_t ca0, cb0, chist[32], cpre[32]; int chi;
+    int32_t cm[100], cb[100];
 } trk_t;
 
-enum { K_MASTER_SILENCE, K_MASTER_HELD, K_MASTER_DIFFERS, K_BACKUP_SILENCE, K_BACKUP_HELD, K_BACKUP_MISSING, K_BACKUP_SKIP, K_MASTER_SKIP };
-static const char *KNAME[] = { "master_silence", "master_held", "master_differs", "backup_silence", "backup_held", "backup_missing", "backup_skip", "master_skip" };
+enum { K_MASTER_SILENCE, K_MASTER_HELD, K_MASTER_DIFFERS, K_BACKUP_SILENCE, K_BACKUP_HELD, K_BACKUP_MISSING, K_BACKUP_SKIP, K_MASTER_SKIP, K_MASTER_CONCEALED };
+static const char *KNAME[] = { "master_silence", "master_held", "master_differs", "backup_silence", "backup_held", "backup_missing", "backup_skip", "master_skip", "master_concealed" };
 
 static bfile_t B[MAXB]; static int nb;
 static trk_t T[MAXT]; static int nt;
@@ -538,6 +541,77 @@ static void miss(trk_t *t, int64_t at, int sig) {
     if (sig) t->missSig = 1;
 }
 
+// ---- concealment in the master: a recorder (or the network before it) that lost a few samples and drew a straight
+// line across the gap. The master then differs from the backup there, and only the shape says which side is right:
+//   * the two agree (within a few steps) for 32 samples either side, so the lock is sample-exact here;
+//   * inside, 3 to 64 samples, the master sits on the straight line between its neighbours (within 1.5 steps);
+//   * the audio around curves plainly (median |second difference| 8 steps or more), so a line that straight is no
+//     accident of quiet, slow audio;
+//   * the backup's samples there curve like the audio around them (at most 4 times its largest bend): it has
+//     the real waveform, not a glitch of its own.
+// All four hold: the master is wrong and the backup has the audio (master_concealed, repaired like silence).
+// Anything else stays master_differs (reported, never written over). Measured Dec 20: 56 concealed 6-sample spots,
+// master within 0.9 steps of the line, surrounding curvature 31 or more, backup bend at most 1.35 times.
+#define CMIN 3
+#define CMAX 64
+#define CCTX 32
+#define CGAP 2                    // a sample inside that happens to match doesn't split the stretch
+#define CSTRAIGHT 1.5
+#define CBEND 8
+static long ctol(const trk_t *t) { long f = t->tol / 16; return f < 4 ? 4 : f; }
+static int cmp_long(const void *a, const void *b) { long x = *(const long *)a, y = *(const long *)b; return (x > y) - (x < y); }
+static int conceal_ok(trk_t *t) {
+    long len = t->cend; if (len < CMIN || len > CMAX || t->cbefore < CCTX || t->cpk <= 2 * ctol(t)) return 0;
+    int32_t a1 = t->cm[len];
+    for (long k = 0; k < len; k++) {
+        double lin = t->ca0 + (double)(a1 - t->ca0) * (k + 1) / (len + 1);
+        if (fabs(t->cm[k] - lin) > CSTRAIGHT) return 0;
+    }
+    // the audio either side: 32 samples before, 32 after (cm[len .. len+CCTX))
+    int32_t x[2 * CCTX]; for (int i = 0; i < CCTX; i++) { x[i] = t->cpre[i]; x[CCTX + i] = t->cm[len + i]; }
+    long bends[2 * CCTX], nbend = 0, big = 0;
+    for (int i = 1; i < CCTX - 1; i++) bends[nbend++] = labs((long)x[i - 1] - 2L * x[i] + x[i + 1]);
+    for (int i = CCTX + 1; i < 2 * CCTX - 1; i++) bends[nbend++] = labs((long)x[i - 1] - 2L * x[i] + x[i + 1]);
+    for (long i = 0; i < nbend; i++) if (bends[i] > big) big = bends[i];
+    qsort(bends, nbend, sizeof *bends, cmp_long);
+    if (bends[nbend / 2] < CBEND) return 0;
+    // the backup inside, with its neighbours (the master's, where the two agree)
+    for (long k = 0; k < len; k++) {
+        long p = k ? t->cb[k - 1] : t->cb0, nx = k + 1 < len ? t->cb[k + 1] : t->cm[len];
+        if (labs(p - 2L * t->cb[k] + nx) > 4 * big) return 0;
+    }
+    return 1;
+}
+static void conceal_put(trk_t *t, int32_t a, int32_t b) { if (t->cn < (long)(sizeof t->cm / sizeof *t->cm)) { t->cm[t->cn] = a; t->cb[t->cn] = b; } t->cn++; }
+static void conceal(trk_t *t, int64_t at, int32_t a, int32_t b) {
+    if (at != t->cnext) { t->cok = 0; t->cst = 0; t->chi = 0; }
+    t->cnext = at + 1;
+    long d = labs((long)a - b);
+    if (d > ctol(t)) {
+        if (t->cst != 1 && !(t->cst == 2 && t->cok <= CGAP)) {
+            // a new stretch: what came before it is its context (a pending one with a difference this close is spoilt)
+            t->cst = 1; t->cstart = at; t->cn = 0; t->cpk = 0; t->ca0 = t->prevA; t->cb0 = t->prevB; t->cbefore = t->cok;
+            for (int i = 0; i < CCTX; i++) t->cpre[i] = t->chist[(t->chi + i) % CCTX];
+        }
+        t->cst = 1; conceal_put(t, a, b); t->cend = t->cn; if (d > t->cpk) t->cpk = d; t->cok = 0;
+    } else {
+        t->cok++;
+        if (t->cst == 1 || t->cst == 2) {
+            t->cst = 2; conceal_put(t, a, b);
+            if (t->cok > CGAP) t->cst = t->cend <= CMAX ? 3 : 0;
+        } else if (t->cst == 3) {
+            conceal_put(t, a, b);
+            if (t->cn >= t->cend + CCTX) {
+                if (conceal_ok(t) && ++t->events <= 5000)
+                    printf("{\"t\":%d,\"ev\":{\"kind\":\"master_concealed\",\"start\":%lld,\"len\":%ld,\"runs\":1,\"peakDb\":%.1f}}\n",
+                           t->id, (long long)t->cstart, t->cend, db24((double)t->cpk));
+                t->cst = 0;
+            }
+        }
+    }
+    t->chist[t->chi] = a; t->chi = (t->chi + 1) % CCTX;
+}
+
 static void compare(trk_t *t, int64_t pos, long i0, long i1, const int32_t *A, const int32_t *Bv, long vlo, long vhi) {
     for (long i = i0; i < i1; i++) {
         int32_t a = A[i];
@@ -545,6 +619,7 @@ static void compare(trk_t *t, int64_t pos, long i0, long i1, const int32_t *A, c
         end_miss(t, pos + i);
         int32_t b = Bv[i]; long d = labs((long)a - b);
         t->compared++;
+        conceal(t, pos + i, a, b);
         if (d > t->tol) {
             t->mismatched++;
             if (!t->inRun) { t->inRun = 1; t->runStart = pos + i; t->rlen = t->mz = t->bz = t->mh = t->bh = t->pk = 0; }

@@ -48,6 +48,9 @@ for take, (tref, at, secs) in enumerate([(T1, B1, 12), (T2, B1 + 22 * R, 10)], 1
         backup[n][at:at + len(clean)] = clean
         master = list(clean)
         if take == 1 and n == 'KICK': master[3 * R:3 * R + 32] = [0] * 32
+        if take == 1 and n == 'KICK':                # a concealed packet: 6 lost samples drawn as a straight line
+            a0, a1 = master[7 * R - 1], master[7 * R + 6]
+            master[7 * R:7 * R + 6] = [(a0 * (6 - k) + a1 * (k + 1)) // 7 for k in range(6)]
         if take == 1 and n == 'OH L': master[4 * R:4 * R + 100] = [0] * 100
         if take == 2 and n == 'SNARE': backup[n][at + 2 * R:at + 2 * R + 2000] = [0] * 2000
         if take == 2 and n == 'VOX': master = master[:6 * R] + master[6 * R + 9600:]   # the master dropped 0.2 s

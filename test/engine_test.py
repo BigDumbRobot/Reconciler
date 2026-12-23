@@ -57,10 +57,16 @@ d = tempfile.mkdtemp(prefix='reconcile-test-')
 take = 12.0
 clean = [signal(1, take), signal(2, take), signal(3, take), [0] * int(take * R)]
 names = ['KICK_01', 'SNARE_01', 'VOX_01', 'SPARE_01']
+def line(x, a, n): return [(x[a - 1] * (n - k) + x[a + n] * (k + 1)) // (n + 1) for k in range(n)]
+# a small concealed packet on KICK at 6.0 s: the real audio there bends only ±30 steps off the line (under the
+# 64-step tolerance), the master holds the straight line
+a2 = int(6.0 * R)
+for k, v in enumerate(line(clean[0], a2, 6)): clean[0][a2 + k] = v + (30, -25, 28, -30, 22, -27)[k]
 master = [list(x) for x in clean]
 for i in range(int(3.0 * R), int(3.0 * R) + 32): master[0][i] = 0                 # master hole: 32 samples
 a = int(5.0 * R)
-for k in range(6): master[1][a + k] = (master[1][a - 1] * (6 - k) + master[1][a + 6] * (k + 1)) // 7   # concealed packet
+for k, v in enumerate(line(master[1], a, 6)): master[1][a + k] = v                # concealed packet
+for k, v in enumerate(line(master[0], a2, 6)): master[0][a2 + k] = v
 TREF = 1_000_000
 os.makedirs(f'{d}/master'); os.makedirs(f'{d}/backup'); os.makedirs(f'{d}/other')
 for n, x in zip(names, master): write_wav(f'{d}/master/{n}.wav', [x], tref=TREF)
@@ -76,6 +82,11 @@ def place(src, lag):
     return ch
 bk = [signal(50, 30), place(clean[2], 813), place(clean[0], 0), place(clean[1], 0), [0] * L, signal(51, 30)]
 for i in range(int(7.0 * R), int(7.0 * R) + 2000): bk[1][base + 813 + i] = 0          # backup dropout on VOX
+# the backup's own faults, the master right: a 6-sample spike on VOX at 2.0 s, and on SNARE at 4.0 s the backup holds
+# a straight line where the master has real audio (the backup's recorder concealed): neither is the master's fault
+for k in range(6): bk[1][base + 813 + int(2.0 * R) + k] += (40000, -52000, 61000, -45000, 50000, -38000)[k]
+b4 = base + int(4.0 * R)
+for k, v in enumerate(line(bk[3], b4, 6)): bk[3][b4 + k] = v
 write_wav(f'{d}/backup/card.wav', bk)
 write_wav(f'{d}/other/unrelated.wav', [signal(70, 30), signal(71, 30)])
 
@@ -107,7 +118,12 @@ def has(t, kind, start, tol=2, length=None):
         if e['kind'] == kind and abs(e['start'] - start) <= tol and (length is None or abs(e['len'] - length) <= tol): return True
     return False
 check(has(0, 'master_silence', 3 * R, 0, 32), f'KICK: 32-sample master hole found ({ev.get(0)})')
-check(any(e['kind'] == 'master_differs' and abs(e['start'] - 5 * R) <= 6 for e in ev.get(1, [])), f'SNARE: concealed packet found ({ev.get(1)})')
+check(has(1, 'master_concealed', 5 * R, 0, 6), f'SNARE: concealed packet found, the master to blame ({ev.get(1)})')
+check(has(0, 'master_concealed', 6 * R, 0, 6), f'KICK: concealed packet under the 64-step tolerance found ({ev.get(0)})')
+check(not any(e['kind'] == 'master_concealed' for e in ev.get(2, [])), f'VOX: a spike on the backup is not the master’s concealment ({ev.get(2)})')
+check(any(e['kind'] == 'master_differs' and abs(e['start'] - 2 * R) <= 6 for e in ev.get(2, [])), 'VOX: the backup spike is still reported as a difference')
+check(not any(e['kind'] == 'master_concealed' and abs(e['start'] - 4 * R) < 480 for e in ev.get(1, [])), f'SNARE: the backup’s own straight line is not blamed on the master ({ev.get(1)})')
+check(sum(e['kind'] == 'master_concealed' for t in ev for e in ev[t]) == 2, 'no other concealment found')
 check(has(2, 'backup_silence', 7 * R, 0, 2000), f'VOX: backup dropout found ({ev.get(2)})')
 for t in (0, 1, 2):
     check(any(e['kind'] == 'backup_skip' and abs(e['start'] - drop_at) <= 480 and e.get('amount') == drop for e in ev.get(t, [])),

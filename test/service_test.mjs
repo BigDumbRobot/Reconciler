@@ -185,6 +185,7 @@ try {
   const L = Object.fromEntries(s.scan.lines.map((l) => [l.name, l]));
   check(s.scan.takes === 2 && s.scan.lines.length === 13, `2 takes, 13 recordings (${s.scan.takes}, ${s.scan.lines.length})`);
   check(L.KICK_01.verify.state === 'errors' && /^Dropout: 32 samples of digital silence inside the audio at 0:03\.000/.test(L.KICK_01.master.items.join()), `KICK_01: the 32-sample hole, red (${L.KICK_01.master.items})`);
+  check(/Patched over for 6 samples at 0:07\.000/.test(L.KICK_01.master.items.join()) && !/Differs from the backup/.test(L.KICK_01.master.items.join()), `KICK_01: the concealed packet, red, not "differs" (${L.KICK_01.master.items})`);
   check(L.ROOM_01.verify.state === 'errors' && /Dropout: 32 samples .* at 0:05\.000/.test(L.ROOM_01.master.items.join()), `ROOM_01 (quiet, -85 dBFS): its hole found and red, not "silent" (${L.ROOM_01.verify.state}: ${L.ROOM_01.master.items})`);
   check(L.BV_02.verify.state === 'errors' && /Dropout: 60 samples .* at 0:03\.000/.test(L.BV_02.master.items.join()), `BV_02: a hole the backup shares is still red (${L.BV_02.verify.state}: ${L.BV_02.master.items})`);
   check(L['OH_01 L'].verify.state === 'errors' && L['OH_01 R'].verify.state === 'clean', 'OH_01 L red, OH_01 R clean');
@@ -245,6 +246,10 @@ try {
     for (let i = 0; i < 32; i++) if (clip(at - cs + i) !== room(facts.B1 + at + i)) same = false;
     for (const i of [0, at - 1, at + 32, at + 5 * R]) if (clip(i - cs) !== m(i)) rest = false;
     check(same && rest, 'ROOM_01_R1: the hole is the backup’s audio, sample for sample; the rest is the master');
+    const kick = pcm(path.join(card, 'card.wav').replace(/$/, '')), kc = pcm(path.join(session, 'Reconciled Audio', 'KICK_01_R1.wav'));
+    const ki = (i) => kick(i * 4);                                     // card.wav: KICK is channel 0 of 4
+    let packet = true; for (let k = 0; k < 6; k++) if (kc(7 * R + k) !== ki(facts.B1 + 7 * R + k)) packet = false;
+    check(packet, 'KICK_01_R1: the concealed packet is the backup’s audio, sample for sample');
     const e = pcm(path.join(session, 'Reconciled Audio', 'BV_02_E1.wav'));
     let nz = 0; for (let i = 0; i < 60; i++) if (e(3 * R + i) !== 0) nz++;
     check(nz === 60, `BV_02_E1: the hole is filled (${nz} of 60 samples)`);
